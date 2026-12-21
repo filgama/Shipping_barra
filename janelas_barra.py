@@ -51,7 +51,7 @@ import time
 import tomllib
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 RAIZ = Path(__file__).parent
@@ -77,10 +77,16 @@ SERVICOS_APL = {
 }
 
 ESTADOS = {"verde": 0, "ambar": 1, "vermelho": 2}
-ESTADO_NOME = {0: "verde", 1: "ambar", 2: "vermelho"}
+# Quarto estado: faltam dados para afirmar GO. Nunca é "verde por omissão".
+SEM_DADOS = 3
+ESTADO_NOME = {0: "verde", 1: "ambar", 2: "vermelho", SEM_DADOS: "none"}
+# Gravidade para combinar avaliações: sem dados é pior do que verde, mas um
+# âmbar/vermelho já demonstrado pelos dados disponíveis prevalece.
+_GRAVIDADE = {0: 0, SEM_DADOS: 1, 1: 2, 2: 3}
 # Semântica GO/NO-GO (doc de análise, secção 8) para os textos de detalhe;
 # as cores/estados internos 0/1/2 e os nomes verde/ambar/vermelho mantêm-se.
-ESTADO_ROTULO = {0: "GO", 1: "conditional GO", 2: "NO-GO"}
+ESTADO_ROTULO = {0: "GO", 1: "conditional GO", 2: "NO-GO",
+                 SEM_DADOS: "insufficient data"}
 # Rótulos UI (inglês) para os tipos internos de estofa PM/BM — os
 # identificadores internos ficam em PT (convenção), só a UI é traduzida.
 ESTOFA_ROTULO = {"PM": "HW", "BM": "LW"}
@@ -93,6 +99,20 @@ UNIDADE_PARAMETRO = {"swell_altura": "m", "swell_periodo": "s",
                      "rajada_kn": "kn", "visibilidade_m": "NM",
                      "corrente_kn": "kn"}
 METROS_POR_NM = 1852.0
+
+
+def _pior(a: int, b: int) -> int:
+    """O mais grave de dois estados (ver _GRAVIDADE)."""
+    return max(a, b, key=_GRAVIDADE.__getitem__)
+
+
+def hora_porto(offset_s: int | None, instante: datetime | None = None) -> datetime:
+    """Hora local do porto (naive, como os tempos da previsão) no `instante`
+    dado, ou agora. `offset_s` é o utc_offset_seconds do Open-Meteo; sem ele
+    devolve UTC. Um `instante` naive é interpretado como hora da máquina."""
+    instante = instante or datetime.now(timezone.utc)
+    utc = instante.astimezone(timezone.utc).replace(tzinfo=None)
+    return utc + timedelta(seconds=offset_s or 0)
 
 
 def _fmt_limiar(regra: dict, valor: float) -> str:
@@ -233,19 +253,22 @@ def _lotes(seq: list, n: int) -> list[list]:
     return [seq[i:i + n] for i in range(0, len(seq), n)]
 
 
-def recolher_meteomar_lote(portos: list[dict], horas: int) -> dict:
+def recolher_meteomar_lote(portos: list[dict], horas: int) -> tuple[dict, dict]:
     """Pede meteo-mar para VÁRIOS portos de uma vez, em lotes de
     LOTE_METEO_PORTOS (ver constante): as duas APIs Open-Meteo aceitam
     coordenadas em lista separada por vírgulas e devolvem um array JSON —
     um objeto por coordenada, na mesma ordem (com uma só coordenada
     devolvem um objeto simples, não um array; normalizamos os dois casos
-    aqui). Devolve {slug: list[dict] | Exception}: se um lote falhar depois
+    aqui). Devolve (previsoes, offsets): `offsets` é {slug: utc_offset_seconds}
+    (hora local do porto, ver hora_porto) e `previsoes` é
+    {slug: list[dict] | Exception}: se um lote falhar depois
     dos retries de _get_json, TODOS os portos desse lote recebem a mesma
     Exception como valor — a degradação fica contida ao lote, os restantes
     lotes continuam. Cortesia time.sleep(0.3) ENTRE LOTES (já não há um
     pedido por porto, por isso já não faz sentido a pausa ser por porto)."""
     dias = max(2, min(7, (horas // 24) + 1))
     out: dict = {}
+    offsets: dict = {}
     lotes = _lotes(portos, LOTE_METEO_PORTOS)
     for indice_lote, lote in enumerate(lotes):
         lats = ",".join(str(p["latitude"]) for p in lote)
@@ -273,13 +296,14 @@ def recolher_meteomar_lote(portos: list[dict], horas: int) -> dict:
             respostas_vento = vento if isinstance(vento, list) else [vento]
             for porto, rm, rv in zip(lote, respostas_marine, respostas_vento):
                 out[porto["slug"]] = _linhas_meteomar(rm["hourly"], rv["hourly"], horas)
+                offsets[porto["slug"]] = rv.get("utc_offset_seconds")
         except Exception as exc:
             # falha contida a este lote — os restantes lotes continuam
             for porto in lote:
                 out[porto["slug"]] = exc
         if indice_lote < len(lotes) - 1:
             time.sleep(0.3)  # cortesia com o Open-Meteo, entre LOTES
-    return out
+    return out, offsets
 
 
 def recolher_meteomar(porto: dict, horas: int) -> list[dict]:
@@ -288,7 +312,7 @@ def recolher_meteomar(porto: dict, horas: int) -> list[dict]:
     (chamadores e testes que só querem um porto); o caminho principal
     (main) usa recolher_meteomar_lote diretamente para poupar pedidos
     HTTP."""
-    resultado = recolher_meteomar_lote([porto], horas)[porto["slug"]]
+    resultado = recolher_meteomar_lote([porto], horas)[0][porto["slug"]]
     if isinstance(resultado, Exception):
         raise resultado
     return resultado
@@ -298,13 +322,16 @@ def recolher_meteomar(porto: dict, horas: int) -> list[dict]:
 # Motor de regras
 # ---------------------------------------------------------------------------
 def avaliar_hora(hora: dict, regras: dict) -> tuple[int, list[str]]:
-    """Devolve (estado 0/1/2, motivos) para uma hora de previsão."""
-    estado, motivos = 0, []
+    """Devolve (estado, motivos) para uma hora de previsão: 0/1/2, ou
+    SEM_DADOS se nenhuma regra disparar mas alguma não puder ser avaliada por
+    falta de dados — ausência de dados nunca conta como GO."""
+    estado, motivos, em_falta = 0, [], []
     dir_por_parametro = {"swell_altura": "swell_dir", "onda_altura": "onda_dir",
                          "vento_kn": "vento_dir", "rajada_kn": "vento_dir"}
     for r in regras.get("regra", []):
         val = hora.get(r["parametro"])
         if val is None:
+            em_falta.append(f"no data: {r['descricao']}")
             continue
         # setor direcional opcional (suporta sectores que cruzam o Norte,
         # ex.: dir_min=300, dir_max=60)
@@ -312,6 +339,11 @@ def avaliar_hora(hora: dict, regras: dict) -> tuple[int, list[str]]:
             dchave = dir_por_parametro.get(r["parametro"])
             d = hora.get(dchave) if dchave else None
             if d is None:
+                # sem direção só há dúvida se o valor atingir o limiar
+                atinge = (val <= r["ambar"] if r.get("sentido") == "abaixo"
+                          else val >= r["ambar"])
+                if atinge:
+                    em_falta.append(f"no direction data: {r['descricao']}")
                 continue
             if r["dir_min"] <= r["dir_max"]:
                 dentro = r["dir_min"] <= d <= r["dir_max"]
@@ -335,7 +367,9 @@ def avaliar_hora(hora: dict, regras: dict) -> tuple[int, list[str]]:
             elif val >= r["ambar"]:
                 estado = max(estado, 1)
                 motivos.append(f"{r['descricao']}: {val:g} ≥ {r['ambar']:g}")
-    return estado, motivos
+    if em_falta:
+        estado = _pior(estado, SEM_DADOS)
+    return estado, motivos + em_falta
 
 
 def avaliar_ukc(calado: float, nivel_mar, regras: dict, onda_altura=None,
@@ -448,12 +482,15 @@ def avaliar_navio(n: dict, previsao: list[dict], avaliacoes: list[tuple],
     ukc = avaliar_ukc(n["calado"], previsao[idx]["nivel_mar"], regras,
                       previsao[idx].get("onda_altura"), profundidade_zh)
     if ukc:
-        estado_n = max(estado_n, ukc[0])
+        estado_n = _pior(estado_n, ukc[0])
         motivos_n.append(ukc[1])
     elif n["calado"] is None:
         motivos_n.append("draught not detected — UKC not assessed")
+    elif previsao[idx]["nivel_mar"] is None:
+        estado_n = _pior(estado_n, SEM_DADOS)
+        motivos_n.append("no sea level data — UKC not assessed")
     for est_nav, motivo_nav in avaliar_navio_tipo(n, previsao[idx], regras):
-        estado_n = max(estado_n, est_nav)
+        estado_n = _pior(estado_n, est_nav)
         motivos_n.append(motivo_nav)
     nota_estofa = None
     if estofas:
@@ -504,9 +541,12 @@ def resumo_janelas(previsao: list[dict], avaliacoes: list[tuple],
         while j < n and avaliacoes[j][0] == 0:
             j += 1
         if j - i >= JANELA_MIN_HORAS:
-            frases.append(
-                f"Next continuous GO window: {_fmt_dia_hora(previsao[i]['tempo'])}"
-                f"–{previsao[j - 1]['tempo'][11:13]}:00 ({j - i} h)")
+            ini, fim = previsao[i]["tempo"], previsao[j - 1]["tempo"]
+            # o dia do fim só se omite quando é o mesmo do início
+            fim_txt = (f"{fim[11:13]}:00" if fim[:10] == ini[:10]
+                       else _fmt_dia_hora(fim))
+            frases.append(f"Next continuous GO window: {_fmt_dia_hora(ini)}"
+                          f"–{fim_txt} ({j - i} h)")
             break
         i = j
     prox_no_go = next((h for h, a in zip(previsao[inicio:], avaliacoes[inicio:])
@@ -514,6 +554,21 @@ def resumo_janelas(previsao: list[dict], avaliacoes: list[tuple],
     if prox_no_go:
         frases.append(f"Next NO-GO: {_fmt_dia_hora(prox_no_go['tempo'])}")
     return frases
+
+
+def resumo_landing(previsao: list[dict], avaliacoes: list[tuple],
+                   agora: datetime) -> tuple[int, str | None]:
+    """(estado da hora corrente, próxima janela verde) para o cartão da
+    landing. `agora` é a hora LOCAL do porto (ver hora_porto). A janela é
+    "now", um texto "Sat 14:00", ou None se não houver."""
+    agora_iso = agora.strftime("%Y-%m-%dT%H:00")
+    idx = next((i for i, h in enumerate(previsao) if h["tempo"] >= agora_iso), 0)
+    estado = avaliacoes[idx][0]
+    if estado == 0:
+        return estado, "now"
+    prox = next((h for h, a in zip(previsao[idx:], avaliacoes[idx:])
+                 if a[0] == 0), None)
+    return estado, _fmt_dia_hora(prox["tempo"]) if prox else None
 
 
 SETORES = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
@@ -1008,7 +1063,6 @@ def recolher_apl(horas: int) -> dict:
     chave "_erros" (lista de strings) se alguma consulta falhar — chave
     à parte para não confundir extrair_navios/filtrar_em_porto, que só
     olham para os serviços conhecidos."""
-    from datetime import timedelta
     hoje = datetime.now().date()
     fim = hoje + timedelta(days=(horas // 24) + 1)
     params = {"dataIni": hoje.isoformat(), "dataFim": fim.isoformat()}
@@ -1199,7 +1253,7 @@ def gerar_svg_mare(previsao, passo=24, alto=56) -> str:
                            passo=passo, marcar_extremos=True, linha_zero=True)
 
 
-COR = {0: "#1E7A5A", 1: "#E2B93B", 2: "#C0392B"}
+COR = {0: "#1E7A5A", 1: "#E2B93B", 2: "#C0392B", SEM_DADOS: "#5C6E7C"}
 
 # Favicon inline (sem ficheiros externos): círculo verde/âmbar simples.
 _FAVICON_SVG = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'>"
@@ -1213,6 +1267,66 @@ FAVICON_HREF = "data:image/svg+xml," + urllib.parse.quote(_FAVICON_SVG)
 # toque/Enter numa célula (agora <button>) abre o detalhe estruturado;
 # marcador de "agora" pela hora do dispositivo (correto mesmo com página em
 # cache) + auto-scroll. prefers-reduced-motion é tratado em CSS.
+# Página antiga (CI parado): o HTML é estático e continuaria a dizer "GO"
+# para sempre, por isso é o browser que compara a hora de geração com a atual.
+# Tem de correr ANTES de JS_PAINEL, que lê os data-* das células.
+JS_ATUALIDADE = """
+<script>
+(function () {
+  var b = document.body;
+  var gerado = Date.parse(b.dataset.gerado);
+  var maxH = Number(b.dataset.idadeMaxH);
+  function todos(sel, fn) {
+    Array.prototype.slice.call(document.querySelectorAll(sel)).forEach(fn);
+  }
+  function verificar() {
+    var idadeH = (Date.now() - gerado) / 3600000;
+    if (idadeH <= maxH) { return; }
+    var txt = idadeH >= 48 ? Math.floor(idadeH / 24) + ' days'
+                           : Math.floor(idadeH) + ' hours';
+    var aviso = document.getElementById('aviso-antigo');
+    aviso.textContent = '⚠ OUTDATED — this page was last updated ' + txt +
+      ' ago. GO/NO-GO statuses are hidden; do not use this data.';
+    aviso.hidden = false;
+    if (b.classList.contains('desatualizado')) { return; }
+    b.classList.add('desatualizado');
+    todos('.cartao-estado', function (x) { x.textContent = 'outdated data'; });
+    todos('.cel', function (c) {
+      c.dataset.rotulo = 'outdated data';
+      c.dataset.motivos = '';
+      c.setAttribute('aria-label', c.dataset.t.replace('T', ' ') +
+                     ' — outdated data');
+    });
+    var det = document.getElementById('detalhe');
+    if (det) { det.hidden = true; }
+  }
+  verificar();
+  setInterval(verificar, 60000);
+})();
+</script>"""
+
+CSS_ATUALIDADE = """
+ .aviso-antigo { background:#C0392B; color:#fff; font-weight:700;
+                 font-size:14px; padding:10px 16px; }
+ .desatualizado .farol, .desatualizado .cel { background:#5C6E7C !important; }
+ .desatualizado .glifo, .desatualizado .marcadores-navios,
+ .desatualizado #resumo-agora,
+ .desatualizado section[data-perecivel] { display:none; }
+"""
+
+
+def _attrs_atualidade(regras: dict) -> str:
+    """Atributos do <body> lidos por JS_ATUALIDADE."""
+    gerado = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # defeito só para robustez; o valor real vem de regras.toml
+    idade = regras.get("atualidade", {}).get("idade_max_h", 12)
+    return f"data-gerado='{gerado}' data-idade-max-h='{idade:g}'"
+
+
+HTML_AVISO_ANTIGO = """<div id="aviso-antigo" class="aviso-antigo" role="alert" hidden></div>
+<noscript><div class="aviso-antigo">JavaScript is off: check the update time
+above — statuses on this page may be outdated.</div></noscript>"""
+
 JS_PAINEL = """
 <script>
 (function () {
@@ -1243,15 +1357,22 @@ JS_PAINEL = """
   cels.forEach(function (c) {
     c.addEventListener('click', function () { mostrar(c); });
   });
-  var ag = new Date();
+  // hora LOCAL DO PORTO (não a do browser): UTC + offset, lida em UTC
+  var ag = new Date(Date.now() + Number(document.body.dataset.offsetS) * 1000);
   function p2(n) { return String(n).padStart(2, '0'); }
-  var iso = ag.getFullYear() + '-' + p2(ag.getMonth() + 1) + '-' +
-            p2(ag.getDate()) + 'T' + p2(ag.getHours()) + ':00';
+  var iso = ag.getUTCFullYear() + '-' + p2(ag.getUTCMonth() + 1) + '-' +
+            p2(ag.getUTCDate()) + 'T' + p2(ag.getUTCHours()) + ':00';
   var atual = document.querySelector('.cel[data-t="' + iso + '"]');
   if (atual) {
     atual.classList.add('agora');
     atual.scrollIntoView({ inline: 'center', block: 'nearest' });
     mostrar(atual);
+    // o texto "Now" foi escrito na geração, que pode ter horas
+    var res = document.getElementById('resumo-estado');
+    if (res) {
+      res.textContent = 'Now: ' + atual.dataset.rotulo + ' — ' +
+        (atual.dataset.motivos || 'conditions within thresholds');
+    }
   }
 
   // marcadores de navios na timeline: toque leva ao cartão e destaca-o
@@ -1284,7 +1405,7 @@ JS_PAINEL = """
 
 
 def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
-                     ais=None) -> str:
+                     ais=None, utc_offset_s=None) -> str:
     """Página de um porto (ports/<slug>.html), em inglês. As secções APL
     (Arrivals/Departures/In port) só aparecem em portos com `apl = true`
     no catálogo. A secção "Live movements (AIS-derived)" (entrada/saída/em
@@ -1294,12 +1415,15 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
     esta funcionalidade e continua reservada a portos com `ais_bbox`
     EXPLÍCITO no catálogo (por agora, só Lisboa) — para os restantes, a
     caixa é derivada (`ais_bbox_derivada`) e a listagem plana redundaria
-    com a secção de movimentos."""
+    com a secção de movimentos. `utc_offset_s` dá a hora local do porto
+    (ver hora_porto); sem ele as horas de geração saem em UTC, rotuladas."""
     e = html.escape
     tem_apl = bool(porto.get("apl"))
     tem_ais = bool(porto.get("ais_bbox"))
     tem_ais_legado = tem_ais and not porto.get("ais_bbox_derivada", False)
-    agora = datetime.now(timezone.utc).astimezone().strftime("%d/%m/%Y %H:%M")
+    agora_dt = hora_porto(utc_offset_s)
+    agora = agora_dt.strftime("%d/%m/%Y %H:%M")
+    rot_fuso = "local port time" if utc_offset_s is not None else "UTC"
 
     # --- AIS em direto (aisstream.io): índices para fusão com os cartões APL
     ais_por_nome, ais_por_imo = {}, {}
@@ -1316,20 +1440,16 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
     janela_estofa = regras.get("estofa", {}).get("janela_min")
 
     # --- resumo do estado atual, para o topo da secção timeline -----------
-    agora_dt = datetime.now()
     agora_iso = agora_dt.strftime("%Y-%m-%dT%H:00")
     idx_agora = next((i for i, h in enumerate(previsao)
                       if h["tempo"] == agora_iso), None)
-    resumo_agora = ""
+    resumo_estado = ""
     if idx_agora is not None:
         est_a, mot_a = avaliacoes[idx_agora]
         rot_a = ESTADO_ROTULO[est_a]
         detalhe_a = mot_a[0] if mot_a else "conditions within thresholds"
-        resumo_agora = f"Now: {rot_a} — {detalhe_a}"
+        resumo_estado = f"Now: {rot_a} — {detalhe_a}"
     resumo_janelas_txt = " · ".join(resumo_janelas(previsao, avaliacoes, agora_dt))
-    if resumo_janelas_txt:
-        resumo_agora = (resumo_agora + " · " + resumo_janelas_txt
-                        if resumo_agora else resumo_janelas_txt)
 
     # --- timeline: um botão por hora ----------------------------------------
     celulas = []
@@ -1372,6 +1492,8 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
             glifo = "<span class='glifo' aria-hidden='true'>▲</span>"
         elif estado == 1:
             glifo = "<span class='glifo' aria-hidden='true'>~</span>"
+        elif estado == SEM_DADOS:
+            glifo = "<span class='glifo' aria-hidden='true'>?</span>"
         rot_estofa = ESTOFA_ROTULO.get(estofa_tipo, estofa_tipo)
         marca_estofa = (f"<span class='marca-estofa' aria-hidden='true'>"
                         f"{rot_estofa}</span>" if estofa_tipo else "")
@@ -1578,8 +1700,8 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
         seccao_ais = ("<div class='aviso-apl' role='note'>⚠ Live ship "
                       "movements are temporarily unavailable — the "
                       "external AIS data service isn't responding right "
-                      "now. All weather, sea-state and tide information "
-                      "on this page is current.</div>")
+                      "now. Weather, sea-state and tide information "
+                      "does not depend on it.</div>")
     else:
         cartoes_ais = []
         for nv_ais in ais["navios"]:
@@ -1612,7 +1734,7 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
                 f"<div class='nmeta'>{e(dist_txt)}"
                 f"{' · ' + e(sog_txt) if sog_txt else ''}</div>"
                 f"{chips_html_ais}{nota_loa}</div></div>")
-        hhmm_ais = ais["quando"].strftime("%H:%M")
+        hhmm_ais = hora_porto(utc_offset_s, ais["quando"]).strftime("%H:%M")
         cab_ais = (f"<p class='sub-ais'>AIS snapshot at {hhmm_ais}, "
                   f"~{ais.get('segundos', 60)} s listening window.</p>")
         seccao_ais = cab_ais + ("".join(cartoes_ais) or
@@ -1663,8 +1785,8 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
         seccao_movimentos = ("<div class='aviso-apl' role='note'>⚠ Live ship "
                              "movements are temporarily unavailable — the "
                              "external AIS data service isn't responding "
-                             "right now. All weather, sea-state and tide "
-                             "information on this page is current.</div>")
+                             "right now. Weather, sea-state and tide "
+                             "information does not depend on it.</div>")
     else:
         grupos_mov = {"entrada": [], "saida": [], "em_porto": []}
         n_indeterminado = 0
@@ -1682,7 +1804,7 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
             plural = "s" if n_indeterminado != 1 else ""
             nota_indet = (f"<p class='vazio'>{n_indeterminado} other vessel"
                          f"{plural} moving nearby (direction unclear).</p>")
-        hhmm_mov = ais["quando"].strftime("%H:%M")
+        hhmm_mov = hora_porto(utc_offset_s, ais["quando"]).strftime("%H:%M")
         cab_mov = (f"<p class='sub-ais'>AIS snapshot at {hhmm_mov}, "
                   f"~{ais.get('segundos', 60)} s window. In port/anchored "
                   "uses the vessel's declared status when available; "
@@ -1693,21 +1815,26 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
             "window.</p>")
         seccao_movimentos = cab_mov + corpo_mov
 
-    resumo_html = (f"<p id='resumo-agora' class='resumo-agora'>{e(resumo_agora)}</p>"
-                  if resumo_agora else "")
+    partes_resumo = []
+    if resumo_estado:
+        partes_resumo.append(f"<span id='resumo-estado'>{e(resumo_estado)}</span>")
+    if resumo_janelas_txt:
+        partes_resumo.append(e(resumo_janelas_txt))
+    resumo_html = (f"<p id='resumo-agora' class='resumo-agora'>"
+                   f"{' · '.join(partes_resumo)}</p>" if partes_resumo else "")
 
     # --- secções condicionais: APL só em portos com apl=true; AIS só com
     # ais_bbox no catálogo -------------------------------------------------
     seccoes_apl = ""
     if tem_apl:
         seccoes_apl = f"""
-<section aria-labelledby="nav-titulo">
+<section aria-labelledby="nav-titulo" data-perecivel>
  <h2 id="nav-titulo">Vessels (APL ETA/ETD) in the forecast window</h2>
  {chips_filtro_html}
  {''.join(cartoes)}
 </section>
 
-<section aria-labelledby="porto-titulo">
+<section aria-labelledby="porto-titulo" data-perecivel>
  <h2 id="porto-titulo">In port now ({len(em_porto)})</h2>
  {seccao_porto}
 </section>
@@ -1715,7 +1842,7 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
     seccao_ais_html = ""
     if tem_ais_legado:
         seccao_ais_html = f"""
-<section aria-labelledby="ais-titulo">
+<section aria-labelledby="ais-titulo" data-perecivel>
  <h2 id="ais-titulo">Live AIS snapshot</h2>
  {seccao_ais}
 </section>
@@ -1723,7 +1850,7 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
     seccao_mov_html = ""
     if tem_ais:
         seccao_mov_html = f"""
-<section aria-labelledby="mov-titulo">
+<section aria-labelledby="mov-titulo" data-perecivel>
  <h2 id="mov-titulo">Live movements (AIS-derived)</h2>
  {seccao_movimentos}
 </section>
@@ -1878,14 +2005,15 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
   * {{ animation-duration:0.01ms !important; animation-iteration-count:1 !important;
       transition-duration:0.01ms !important; scroll-behavior:auto !important; }}
  }}
-</style></head>
-<body>
+{CSS_ATUALIDADE}</style></head>
+<body {_attrs_atualidade(regras)} data-offset-s='{utc_offset_s or 0}'>
 <header>
  <div class="sub"><a href="../index.html">← All ports</a></div>
  <h1>{e(nome_pagina)}</h1>
- <div class="sub">Updated at {agora} · Open-Meteo Marine{' + APL' if tem_apl else ''} ·
+ <div class="sub">Updated at {agora} ({rot_fuso}) · Open-Meteo Marine{' + APL' if tem_apl else ''} ·
  editable thresholds</div>
 </header>
+{HTML_AVISO_ANTIGO}
 <div class="aviso" role="note">⚠ Informal planning aid — NOT an operational tool.
 It does not replace port authorities, VTS, pilotage, official tide tables or
 local regulations. All thresholds are generic placeholders, not validated for
@@ -1910,6 +2038,7 @@ any specific port.</div>
    <span class="legenda-item"><span class="dot" style="background:{COR[0]}"></span>GO</span>
    <span class="legenda-item"><span class="dot" style="background:{COR[1]}"></span>conditional GO (~)</span>
    <span class="legenda-item"><span class="dot" style="background:{COR[2]}"></span>NO-GO (▲)</span>
+   <span class="legenda-item"><span class="dot" style="background:{COR[SEM_DADOS]}"></span>insufficient data (?)</span>
    <span class="legenda-item">dark strip on top = night</span>
    <span class="legenda-item">HW/LW = slack water (high/low water)</span>
    <span class="legenda-item">▼ arrival · ▲ departure (vessel marker)</span>
@@ -1932,6 +2061,7 @@ any specific port.</div>
 <footer>All times are local port time. Sea level: Open-Meteo model (not an
 official tide table).{' APL data © Administração do Porto de Lisboa.' if tem_apl else ''}
 Personal project, open source.</footer>
+{JS_ATUALIDADE}
 {JS_PAINEL}
 </body></html>"""
 
@@ -1969,6 +2099,10 @@ def gerar_html_landing(resultados, regras) -> str:
             cor = COR.get(r["estado_atual"], "#5C6E7C")
             if r["erro"] is not None:
                 estado_txt = "no data this run"
+            elif r["estado_atual"] == SEM_DADOS:
+                estado_txt = "insufficient data now"
+                if r["proxima_verde"]:
+                    estado_txt += f" · next green window: {r['proxima_verde']}"
             elif r["proxima_verde"] == "now":
                 estado_txt = "green window: now"
             elif r["proxima_verde"]:
@@ -2049,13 +2183,14 @@ def gerar_html_landing(resultados, regras) -> str:
   .aviso {{ background:#15222D; color:#E6EDF3;
            border-bottom:1px solid #33475A; }}
  }}
-</style></head>
-<body>
+{CSS_ATUALIDADE}</style></head>
+<body {_attrs_atualidade(regras)}>
 <header>
  <h1>Port Approach Windows — Europe</h1>
  <div class="sub">Updated at {agora_utc} UTC · Open-Meteo Marine ·
  editable thresholds</div>
 </header>
+{HTML_AVISO_ANTIGO}
 <div class="aviso" role="note">⚠ Informal planning aid — NOT an operational tool.
 It does not replace port authorities, VTS, pilotage, official tide tables or
 local regulations. All thresholds are generic placeholders, not validated for
@@ -2068,6 +2203,7 @@ any specific port.</div>
 <footer>Each port links to its detailed 72-hour panel (local port time).
 Sea level: Open-Meteo model (not an official tide table).
 Personal project, open source.</footer>
+{JS_ATUALIDADE}
 <script>
 (function () {{
   var campo = document.getElementById('filtro');
@@ -2141,7 +2277,6 @@ def main() -> None:
               f"({ais_diag['tentativas']} tentativa(s))")
 
     (RAIZ / "ports").mkdir(exist_ok=True)
-    agora_dt = datetime.now()
 
     # Meteo-mar em LOTE para todos os portos desta corrida, ANTES do loop —
     # ver LOTE_METEO_PORTOS/recolher_meteomar_lote: 2 pedidos por lote de
@@ -2149,7 +2284,7 @@ def main() -> None:
     n_lotes = (len(portos) + LOTE_METEO_PORTOS - 1) // LOTE_METEO_PORTOS
     print(f"[METEO] a pedir previsões em {n_lotes} lote(s) de até "
           f"{LOTE_METEO_PORTOS} porto(s) …")
-    meteo_por_slug = recolher_meteomar_lote(portos, args.horas)
+    meteo_por_slug, offsets = recolher_meteomar_lote(portos, args.horas)
 
     resultados = []
     for porto in portos:
@@ -2175,28 +2310,12 @@ def main() -> None:
 
             (RAIZ / "ports" / f"{slug}.html").write_text(
                 gerar_html_porto(porto, previsao, avaliacoes, navios, apl,
-                                 regras, ais=ais),
+                                 regras, ais=ais,
+                                 utc_offset_s=offsets.get(slug)),
                 encoding="utf-8")
 
-            # estado da hora corrente + próxima janela verde, para a landing.
-            # NOTA: as horas da previsão estão na hora LOCAL do porto
-            # (timezone=auto); usar a hora local da máquina como aproximação
-            # da "hora corrente" é aceitável dentro da Europa (desvio máximo
-            # de ~2-3 h nos extremos do fuso) — o cartão é um resumo, o
-            # detalhe autoritativo está na página do porto.
-            agora_iso = agora_dt.strftime("%Y-%m-%dT%H:00")
-            idx = next((i for i, h in enumerate(previsao)
-                        if h["tempo"] >= agora_iso), 0)
-            estado_atual = avaliacoes[idx][0]
-            proxima_verde = None
-            if estado_atual == 0:
-                proxima_verde = "now"
-            else:
-                prox = next((h for h, a in zip(previsao[idx:],
-                                               avaliacoes[idx:])
-                             if a[0] == 0), None)
-                if prox:
-                    proxima_verde = _fmt_dia_hora(prox["tempo"])
+            estado_atual, proxima_verde = resumo_landing(
+                previsao, avaliacoes, hora_porto(offsets.get(slug)))
             resultados.append({"porto": porto, "estado_atual": estado_atual,
                                "proxima_verde": proxima_verde, "erro": None})
             print(f"[{slug}] OK — estado atual "

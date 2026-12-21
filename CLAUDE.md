@@ -18,7 +18,7 @@ uma página de detalhe por porto (`ports/<slug>.html`). Fontes:
    nível do mar modelado e vento, na coordenada de aproximação de CADA
    porto (`timezone=auto` → horas na hora local do porto)
 3. **`regras.toml`** — motor de regras com limiares editáveis que classifica
-   cada hora como **verde / âmbar / vermelho** e avalia UKC por navio
+   cada hora como **verde / âmbar / vermelho** (ou "sem dados") e avalia UKC por navio
 4. **APL** (portodelisboa.pt) — chegadas (ETA), navios em porto, partidas
    (ETD) — **só para Lisboa** (`apl = true` no catálogo); os outros portos
    não têm fonte equivalente de escalas (não existe API pública equivalente
@@ -292,10 +292,26 @@ publicar.
       escolhidas para o ponto de grelha meteo — refinar com o tempo.
 - [ ] Estofa derivada de PM/BM do nível modelado (Open-Meteo), não da
       estofa real da corrente — desfasamento local não calibrado.
-- [ ] O estado "atual" dos cartões da landing usa a hora local da máquina
+- [x] ~~O estado "atual" dos cartões da landing usa a hora local da máquina
       do CI como aproximação da hora local de cada porto (desvio máximo
-      ~2-3 h nos extremos da Europa) — detalhe autoritativo na página do
-      porto.
+      ~2-3 h nos extremos da Europa)~~ — resolvido 2026-12-21: `hora_porto`
+      aplica o `utc_offset_seconds` do Open-Meteo na landing, nas páginas de
+      porto ("Now", "Updated at", hora do snapshot AIS) e no JS
+      (`data-offset-s`; antes usava o fuso do browser).
+- [x] Páginas antigas a mostrar GO (2026-12-21): o GitHub desativa workflows
+      agendados após 60 dias sem commits; aconteceu a 2026-09-18 e o site
+      ficou 3 meses a dizer "GO now". `JS_ATUALIDADE` compara no browser a
+      hora de geração com `[atualidade] idade_max_h` (`regras.toml`) e, se
+      excedida, mostra um aviso e esconde os estados. NÃO impede a
+      desativação: é preciso reativar o workflow à mão (Actions → Enable
+      workflow) e haver commits regulares.
+- [x] Dados em falta contavam como GO (2026-12-21): `avaliar_hora` devolve
+      `SEM_DADOS` ("insufficient data", cinzento, `?`) se alguma regra não
+      puder ser avaliada e nenhuma disparar; âmbar/vermelho prevalecem
+      (`_pior`/`_GRAVIDADE` — nunca combinar estados com `max()`).
+- [ ] O texto dos cartões da landing ("green window: now") é o da hora de
+      geração, que pode ter várias horas; só as páginas de porto recalculam
+      o "Now" no browser.
 - [ ] As `[notas_regulamentares]` são específicas de Lisboa mas aparecem em
       todos os portos (assinaladas como tal) — notas por porto são trabalho
       futuro.

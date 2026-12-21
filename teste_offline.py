@@ -3,7 +3,7 @@
 """Teste offline — sem rede, sem dependências. Corre: python teste_offline.py
 Obrigatório antes de commits que toquem no motor de regras, parser ou HTML."""
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import janelas_barra as jb
 
@@ -48,6 +48,7 @@ def previsao_fixa() -> list[dict]:
         "swell_dir": 315.0, "swell_periodo": 12.0,
         "nivel_mar": niveis[i],
         "vento_kn": 10.0, "rajada_kn": 14.0, "vento_dir": 350.0,
+        "visibilidade_m": 10000.0,
     } for i in range(12)]
 
 
@@ -56,6 +57,85 @@ def teste_avaliar_hora_basico():
     assert jb.avaliar_hora(prev[0], REGRAS)[0] == 0
     estado, motivos = jb.avaliar_hora(prev[6], REGRAS)
     assert estado == 1 and any("Swell" in m for m in motivos), motivos
+
+
+def teste_avaliar_hora_sem_dados():
+    base = previsao_fixa()[0]
+    # nada disponível, ou só um parâmetro em falta: nunca GO
+    estado, motivos = jb.avaliar_hora({"tempo": "x"}, REGRAS)
+    assert estado == jb.SEM_DADOS and len(motivos) == 3, motivos
+    estado, motivos = jb.avaliar_hora(dict(base, visibilidade_m=None), REGRAS)
+    assert estado == jb.SEM_DADOS and motivos == ["no data: Visibilidade"]
+    # âmbar/vermelho já demonstrado prevalece, mas a falta fica nos motivos
+    for swell, esperado in ((2.5, 1), (3.5, 2)):
+        estado, motivos = jb.avaliar_hora(
+            dict(base, swell_altura=swell, visibilidade_m=None), REGRAS)
+        assert estado == esperado and "no data: Visibilidade" in motivos
+        assert "Swell" in motivos[0]
+    # direção em falta só levanta dúvida se o valor atingir o limiar
+    assert jb.avaliar_hora(dict(base, vento_dir=None), REGRAS)[0] == 0
+    assert jb.avaliar_hora(dict(base, vento_dir=None, vento_kn=20.0),
+                           REGRAS)[0] == jb.SEM_DADOS
+
+
+def teste_navio_sem_nivel_mar():
+    prev = previsao_fixa()
+    prev[0]["nivel_mar"] = None
+    avals = [jb.avaliar_hora(h, REGRAS) for h in prev]
+    navio = {"nome": "T", "momento": datetime(2026, 7, 18, 0, 0),
+             "calado": 8.0, "tipo": ""}
+    estado, motivos, _, _ = jb.avaliar_navio(navio, prev, avals, REGRAS, [],
+                                             profundidade_zh=15.0)
+    assert estado == jb.SEM_DADOS and any("sea level" in m for m in motivos)
+
+
+def teste_hora_porto():
+    utc = datetime(2026, 7, 18, 22, 30, tzinfo=timezone.utc)
+    assert jb.hora_porto(10800, utc) == datetime(2026, 7, 19, 1, 30)
+    assert jb.hora_porto(None, utc) == datetime(2026, 7, 18, 22, 30)
+
+
+def teste_resumo_landing():
+    prev = [{"tempo": f"2026-07-18T{i:02d}:00"} for i in range(6)]
+    avals = [(s, []) for s in (0, 0, 2, 0, jb.SEM_DADOS, 1)]
+    def em(h):
+        return jb.resumo_landing(prev, avals, datetime(2026, 7, 18, h, 20))
+    assert em(1) == (0, "now")
+    assert em(2) == (2, "Sat 03:00")
+    assert em(4) == (jb.SEM_DADOS, None)
+
+
+def teste_offsets_do_lote():
+    original = jb._get_json
+    jb._get_json = lambda url: {"utc_offset_seconds": 3600,
+                                "hourly": {"time": ["2026-07-18T00:00"]}}
+    try:
+        previsoes, offsets = jb.recolher_meteomar_lote([PORTO_TESTE], 24)
+    finally:
+        jb._get_json = original
+    assert offsets == {"teste": 3600} and len(previsoes["teste"]) == 1
+
+
+def teste_html_atualidade_e_fuso():
+    prev = previsao_fixa()
+    prev[3]["visibilidade_m"] = None
+    avals = [jb.avaliar_hora(h, REGRAS) for h in prev]
+    regras = dict(REGRAS, atualidade={"idade_max_h": 7})
+    out = jb.gerar_html_porto(PORTO_TESTE, prev, avals, [], {}, regras,
+                              utc_offset_s=3600)
+    assert "data-offset-s='3600'" in out and "(local port time)" in out
+    assert "insufficient data" in out and "data-estado='none'" in out
+    # a verificação de atualidade tem de correr antes do JS do painel
+    assert out.index("verificar();") < out.index("mostrar(atual)")
+    landing = jb.gerar_html_landing(
+        [{"porto": PORTO_TESTE, "estado_atual": jb.SEM_DADOS,
+          "proxima_verde": None, "erro": None}], regras)
+    assert "insufficient data now" in landing
+    for pagina in (out, landing):
+        assert "data-idade-max-h='7'" in pagina and "data-gerado='" in pagina
+        assert 'id="aviso-antigo"' in pagina
+    # sem offset, a hora de geração é UTC e di-lo
+    assert "(UTC)" in jb.gerar_html_porto(PORTO_TESTE, prev, avals, [], {}, regras)
 
 
 def teste_setor_circular():
@@ -229,6 +309,12 @@ def teste_resumo_janelas():
     # demais para ser anunciada
     frases2 = jb.resumo_janelas(prev, avals, agora=datetime(2026, 7, 18, 9, 0))
     assert not any("GO window" in f for f in frases2), frases2
+    # janela que atravessa a meia-noite: o fim leva o dia
+    prev3 = [{"tempo": f"2026-07-{18 + i // 24}T{i % 24:02d}:00"}
+             for i in range(48)]
+    frases3 = jb.resumo_janelas(prev3, [(0, [])] * 48,
+                                agora=datetime(2026, 7, 18, 10, 0))
+    assert "Sat 10:00–Sun 23:00 (38 h)" in frases3[0], frases3
 
 
 def teste_avaliar_navio():
@@ -793,7 +879,10 @@ def teste_com_tentativas():
         pass
 
 
-TESTES = [teste_avaliar_hora_basico, teste_setor_circular, teste_ukc,
+TESTES = [teste_avaliar_hora_basico, teste_avaliar_hora_sem_dados,
+          teste_navio_sem_nivel_mar, teste_hora_porto, teste_resumo_landing,
+          teste_offsets_do_lote, teste_html_atualidade_e_fuso,
+          teste_setor_circular, teste_ukc,
           teste_ukc_margem_ondulacao, teste_sentido_abaixo,
           teste_avaliar_navio_tipo, teste_detetar_estofas,
           teste_extrair_navios, teste_cardeal_seta,
