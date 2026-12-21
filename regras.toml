@@ -38,6 +38,7 @@ fonte = "PLACEHOLDER — doc de análise refere ±45 min da estofa para atracaç
 
 # --- Regras horárias (aplicadas à previsão hora a hora) ----------------------
 # Estados: verde (sem restrição), ambar (atenção), vermelho (janela má).
+# Se faltar o dado de alguma regra, a hora nunca é verde: "insufficient data".
 # Cada regra: parametro, limiares ambar/vermelho e, opcionalmente, um setor
 # direcional [dir_min, dir_max] em graus (só avalia se a direção cair no setor).
 
@@ -148,6 +149,13 @@ sog_a_navegar_kn = 3.0     # acima disto: considera-se a navegar
 cog_tolerancia_graus = 90  # meia-abertura do cone COG vs marcação ao porto
 raio_movimento_mn = 20     # só classifica navios a menos disto do porto
 fonte = "PLACEHOLDER — heurística de snapshot AIS, validar com piloto/prática"
+
+[atualidade]
+# Idade (horas desde a geração) a partir da qual a página se declara
+# desatualizada e esconde os estados GO/NO-GO. Folgado face ao intervalo real
+# entre execuções do CI (set. 2026: mediana ~4 h, máximo ~7 h, apesar do cron de 30 min).
+idade_max_h = 12
+fonte = "PLACEHOLDER — por validar com piloto"
 
 [notas_regulamentares]
 # Informação qualitativa (não numérica) mostrada no painel, com fonte pública.
