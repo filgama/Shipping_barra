@@ -47,11 +47,11 @@ fonte = "PLACEHOLDER — doc de análise refere ±45 min da estofa para atracaç
 # `fonte` continuam em português (proveniência interna).
 
 [[regra]]
-id = "swell_oeste"
-descricao = "W/SW swell on the approach"
+id = "swell"
+# Sem setor: genérica para qualquer costa. Lisboa restringe-a a W/SW no
+# catálogo ([porto.regras.swell] em portos.toml).
+descricao = "Swell on the approach"
 parametro = "swell_altura"
-dir_min = 190
-dir_max = 300
 ambar = 2.5
 vermelho = 3.5
 fonte = "PLACEHOLDER — to be validated with pilot"
@@ -126,6 +126,7 @@ fonte = "PLACEHOLDER — analysis doc section 5.2: above ~2.5-3 m Hs the pilot b
 [[regra_navio]]
 id = "roro_vento"
 tipos = ["ro-ro", "roro", "ro/ro"]
+portos = ["lisboa"]   # regulamento da APL: não se aplica a outros portos
 parametro = "vento_kn"
 vermelho = 20.0
 descricao = "APL regulation: RO-RO barred with wind > 20 kn"
@@ -146,7 +147,8 @@ fonte = "PLACEHOLDER — citado no doc de análise como regra APL, artigo por co
 # docs/2026-07-19-movimentos-ais-todos-portos-design.md.
 sog_parado_kn = 0.5        # abaixo disto: parado/fundeado/atracado
 sog_a_navegar_kn = 3.0     # acima disto: considera-se a navegar
-cog_tolerancia_graus = 90  # meia-abertura do cone COG vs marcação ao porto
+cog_tolerancia_graus = 60  # meia-abertura do cone COG vs marcação ao porto
+# (com 90 não havia "indeterminado": todo o navio de passagem era entrada ou saída)
 raio_movimento_mn = 20     # só classifica navios a menos disto do porto
 fonte = "PLACEHOLDER — heurística de snapshot AIS, validar com piloto/prática"
 
@@ -159,11 +161,9 @@ fonte = "PLACEHOLDER — por validar com piloto"
 
 [notas_regulamentares]
 # Informação qualitativa (não numérica) mostrada no painel, com fonte pública.
-# Notas específicas de LISBOA (herdadas da primeira versão do painel);
-# mostradas em todos os portos até haver notas por porto — assinaladas como
-# tal na primeira linha.
+# Notas específicas de LISBOA; só aparecem nos portos listados.
+portos = ["lisboa"]
 itens = [
-  "These qualitative notes refer to the Port of LISBON (original scope of this project); per-port notes are future work.",
   "The Harbour Master may close or restrict the Lisbon bar based on weather and sea conditions, after consulting the Port Authority (CPL notice).",
   "Pilotage is compulsory from outside the bars for vessels in scope; pilot boarding as per the APL Port Authority Regulation.",
   "Tankers carrying dangerous cargo of classes 2, 6 and 8 face specific restrictions (APL Regulation).",

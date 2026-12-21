@@ -2,7 +2,9 @@
 # Coordenadas = ponto de APROXIMAÇÃO ao porto (para a grelha Open-Meteo),
 # aproximadas (~±0,1°), por refinar; NÃO são limiares de decisão.
 # Campos opcionais: apl (API do Porto de Lisboa), ais_bbox (aisstream.io),
-# profundidade_zh (para UKC; PLACEHOLDER até confirmação em carta oficial).
+# profundidade_zh (para UKC; PLACEHOLDER até confirmação em carta oficial),
+# digitraffic_locode / ais_digitraffic (API pública finlandesa) e
+# [porto.regras.<id>] (overrides de limiares por porto).
 
 [[porto]]
 slug = "lisboa"
@@ -14,6 +16,13 @@ longitude = -9.38
 apl = true
 ais_bbox = [[[38.35, -9.75], [38.95, -8.85]]]
 profundidade_zh = 15.0   # PLACEHOLDER — confirmar com carta IH
+
+# Overrides por porto: campos que substituem os da [[regra]] com o mesmo id em
+# regras.toml. Manter a `fonte` de cada valor (regra de ouro do projeto).
+[porto.regras.swell]
+descricao = "W/SW swell on the approach"
+dir_min = 190
+dir_max = 300
 
 [[porto]]
 slug = "leixoes"
@@ -230,6 +239,9 @@ pais = "FI"
 bandeira = "🇫🇮"
 latitude = 60.12
 longitude = 24.95
+digitraffic_locode = "FIHEL"                # escalas agendadas (API pública)
+digitraffic_areas_excluidas = ["Loviisa"]   # outro porto, ~80 km a leste
+ais_digitraffic = true
 
 [[porto]]
 slug = "tallinn"
@@ -238,6 +250,7 @@ pais = "EE"
 bandeira = "🇪🇪"
 latitude = 59.47
 longitude = 24.75
+ais_digitraffic = true
 
 [[porto]]
 slug = "riga"

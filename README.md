@@ -65,7 +65,8 @@ ligado a `secrets.AISSTREAM_KEY` — só falta criar o secret no repositório
 3. Separador **Actions** → workflow "Atualizar Port Approach Windows" →
    **Run workflow** (primeira execução manual).
 4. O site fica em `https://<utilizador>.github.io/<repositório>/` e
-   atualiza-se sozinho a cada 30 minutos. No Android/iPhone: abrir o link →
+   atualiza-se sozinho (agendado de 30 em 30 min, mas o GitHub atrasa ou
+   salta execuções: na prática, a cada ~4 h) e após cada merge. No Android/iPhone: abrir o link →
    menu do browser → **Adicionar ao ecrã principal**.
 
 Na landing, usa o campo "Filter ports…" para encontrar um porto; em cada
@@ -78,7 +79,10 @@ Tudo em `portos.toml` — acrescentar um porto é acrescentar uma entrada
 Campos opcionais: `profundidade_zh` (ativa o UKC), `ais_bbox` (caixa AIS
 afinada à mão; quando ausente, é derivada automaticamente da coordenada de
 aproximação — todos os portos têm movimentos AIS, com ou sem este campo),
-`apl = true` (só faz sentido para Lisboa).
+`apl = true` (só faz sentido para Lisboa), `digitraffic_locode` /
+`ais_digitraffic` (portos cobertos pela API pública finlandesa — Helsínquia
+tem escalas agendadas e AIS, Talin tem AIS) e `[porto.regras.<id>]`
+(limiares próprios do porto, que substituem os de `regras.toml`).
 
 ## Afinar as regras
 

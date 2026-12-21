@@ -37,6 +37,7 @@ não substitui JUP, VTS, Capitania nem o juízo do piloto.
 
 import argparse
 import base64
+import gzip
 import hashlib
 import html
 import json
@@ -100,6 +101,10 @@ UNIDADE_PARAMETRO = {"swell_altura": "m", "swell_periodo": "s",
                      "corrente_kn": "kn"}
 METROS_POR_NM = 1852.0
 
+# Valores "não disponível" do standard AIS (semântica fixa, não limiares).
+AIS_SOG_INDISPONIVEL = 102.3
+AIS_COG_INDISPONIVEL = 360.0
+
 
 def _pior(a: int, b: int) -> int:
     """O mais grave de dois estados (ver _GRAVIDADE)."""
@@ -136,6 +141,29 @@ def _fmt_limiar(regra: dict, valor: float) -> str:
 def carregar_regras() -> dict:
     with open(RAIZ / "regras.toml", "rb") as f:
         return tomllib.load(f)
+
+
+def regras_do_porto(regras: dict, porto: dict) -> dict:
+    """Regras em vigor num porto: aplica as overrides `[porto.regras.<id>]`
+    do catálogo (campos que substituem ou acrescentam aos da `[[regra]]` com
+    esse id) e retira o que é específico de outros portos (`portos = [...]`
+    em `[[regra_navio]]` e `[notas_regulamentares]`). Não altera `regras`."""
+    overrides = porto.get("regras", {})
+    desconhecidas = set(overrides) - {r.get("id") for r in regras.get("regra", [])}
+    if desconhecidas:
+        raise ValueError(f"{porto['slug']}: override de regra inexistente: "
+                         f"{', '.join(sorted(desconhecidas))}")
+
+    def aplica(bloco: dict) -> bool:
+        return "portos" not in bloco or porto["slug"] in bloco["portos"]
+
+    out = dict(regras)
+    out["regra"] = [{**r, **overrides.get(r.get("id"), {})}
+                    for r in regras.get("regra", [])]
+    out["regra_navio"] = [r for r in regras.get("regra_navio", []) if aplica(r)]
+    if not aplica(regras.get("notas_regulamentares", {})):
+        out["notas_regulamentares"] = {}
+    return out
 
 
 def carregar_portos() -> list[dict]:
@@ -191,9 +219,14 @@ def _com_tentativas(fn, tentativas=3, pausa_base=1.5):
 
 def _get_json(url: str) -> dict:
     def _pedir():
-        req = urllib.request.Request(url, headers={"User-Agent": "janelas-barra"})
+        # gzip: o Digitraffic responde 406 a quem não o aceite
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "janelas-barra", "Accept-Encoding": "gzip"})
         with urllib.request.urlopen(req, timeout=30) as r:
-            return json.loads(r.read().decode())
+            corpo = r.read()
+            if r.headers.get("Content-Encoding") == "gzip":
+                corpo = gzip.decompress(corpo)
+            return json.loads(corpo.decode())
     return _com_tentativas(_pedir)
 
 
@@ -481,10 +514,16 @@ def avaliar_navio(n: dict, previsao: list[dict], avaliacoes: list[tuple],
     motivos_n = list(motivos_n) or ["conditions within thresholds"]
     ukc = avaliar_ukc(n["calado"], previsao[idx]["nivel_mar"], regras,
                       previsao[idx].get("onda_altura"), profundidade_zh)
-    if ukc:
+    # sem UKC avaliado, o melhor que se pode dizer é "conditional GO"
+    if profundidade_zh is None:
+        estado_n = _pior(estado_n, 1)
+        motivos_n.append("UKC not assessed: no reference depth configured "
+                         "for this port")
+    elif ukc:
         estado_n = _pior(estado_n, ukc[0])
         motivos_n.append(ukc[1])
     elif n["calado"] is None:
+        estado_n = _pior(estado_n, 1)
         motivos_n.append("draught not detected — UKC not assessed")
     elif previsao[idx]["nivel_mar"] is None:
         estado_n = _pior(estado_n, SEM_DADOS)
@@ -495,8 +534,12 @@ def avaliar_navio(n: dict, previsao: list[dict], avaliacoes: list[tuple],
     nota_estofa = None
     if estofas:
         janela_estofa = regras.get("estofa", {}).get("janela_min")
-        prox = min(estofas, key=lambda es: abs(es["indice"] - idx))
-        delta_min = abs(prox["indice"] - idx) * 60
+        # ao minuto: a ETA raramente cai na hora certa da previsão
+        def _dist_min(es):
+            quando = datetime.strptime(es["tempo"], "%Y-%m-%dT%H:%M")
+            return abs((quando - n["momento"]).total_seconds()) / 60
+        prox = min(estofas, key=_dist_min)
+        delta_min = _dist_min(prox)
         hh_estofa = prox["tempo"][11:13]
         rot_estofa = ESTOFA_ROTULO.get(prox["tipo"], prox["tipo"])
         if janela_estofa and delta_min <= janela_estofa:
@@ -818,6 +861,15 @@ def classificar_movimento(navio: dict, porto: dict, regras: dict) -> str:
     return "indeterminado"
 
 
+def _limpar_indisponiveis(nv: dict) -> None:
+    """Troca por None os valores AIS que significam "não disponível"
+    (SOG 102.3, COG 360), que de outro modo passariam por leituras reais."""
+    if nv.get("sog") is not None and nv["sog"] >= AIS_SOG_INDISPONIVEL:
+        nv["sog"] = None
+    if nv.get("cog") is not None and nv["cog"] >= AIS_COG_INDISPONIVEL:
+        nv["cog"] = None
+
+
 def _agregar_ais(mensagens: list[dict], porto: dict) -> list[dict]:
     """Agrega mensagens AIS (PositionReport + ShipStaticData, formato
     aisstream.io) por MMSI, fundindo posição, estado de navegação
@@ -845,6 +897,7 @@ def _agregar_ais(mensagens: list[dict], porto: dict) -> list[dict]:
                                  ("Latitude", "lat"), ("Longitude", "lon")):
                 if corpo.get(campo) is not None:
                     nv[chave] = corpo[campo]
+            _limpar_indisponiveis(nv)
             # 0 é um NavigationalStatus válido ("under way using engine") —
             # testar `is not None`, não truthiness, para não o perder.
             if corpo.get("NavigationalStatus") is not None:
@@ -1087,6 +1140,135 @@ def recolher_apl(horas: int) -> dict:
             print(f"erro: {exc}")
             out.setdefault("_erros", []).append(f"{titulo}: {exc}")
     return out
+
+
+# ---------------------------------------------------------------------------
+# Digitraffic (Fintraffic) — escalas e AIS do Golfo da Finlândia
+# ---------------------------------------------------------------------------
+# API pública sem chave, licença CC BY 4.0 (exige atribuição — ver rodapé).
+# Catálogo: `digitraffic_locode` liga as escalas agendadas; `ais_digitraffic`
+# usa este AIS em vez do aisstream.io (que fica como recurso).
+API_DIGITRAFFIC = "https://meri.digitraffic.fi/api"
+# Idade máxima de uma posição AIS para contar no snapshot — filtro técnico.
+DIGITRAFFIC_AIS_IDADE_MAX_S = 1800
+# vesselTypeCode -> rótulo UI (tabela code-descriptions da própria API).
+DIGITRAFFIC_TIPOS = {
+    10: "Passenger vessel", 20: "Passenger car ferry", 30: "Rail ferry",
+    40: "Ro-Ro", 44: "Car carrier", 50: "Container ship",
+    60: "Dry-bulk vessel", 70: "Dry cargo vessel", 80: "Tanker",
+    81: "Oil tanker", 82: "Gas tanker", 83: "Chemical tanker", 91: "Tug",
+    93: "Barge", 94: "Pusher", 95: "Pusher barge", 96: "Tanker barge"}
+
+
+def _registos_digitraffic(escalas: list[dict], offset_s: int | None,
+                          areas_excluidas=()) -> list[dict]:
+    """Função PURA: port-calls do Digitraffic -> registos com os nomes de
+    campo da APL, para reutilizar extrair_navios/filtrar_em_porto. Tempos
+    passam de UTC para a hora local do porto; calado 0 significa não
+    declarado. Um registo por área portuária da escala."""
+    def local(iso):
+        if not iso:
+            return ""
+        utc = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+        return hora_porto(offset_s, utc).strftime("%Y-%m-%d %H:%M")
+
+    out = []
+    for c in escalas:
+        for a in c.get("portAreaDetails") or []:
+            zona = a.get("portAreaName") or ""
+            if zona in areas_excluidas:
+                continue
+            out.append({
+                "navio": c.get("vesselName") or "?",
+                "imo": str(c.get("imoLloyds") or ""),
+                "nv_tipoNavio": DIGITRAFFIC_TIPOS.get(c.get("vesselTypeCode"), ""),
+                "zona": zona,
+                "eta": local(a.get("eta")), "ata": local(a.get("ata")),
+                "etd": local(a.get("etd")), "atd": local(a.get("atd")),
+                "caladoMaxEntrada": a.get("arrivalDraught") or None,
+                "caladoMaxSaida": a.get("departureDraught") or None})
+    return out
+
+
+def recolher_escalas_digitraffic(porto: dict, horas: int,
+                                 offset_s: int | None) -> dict:
+    """Escalas agendadas de `porto["digitraffic_locode"]`, no mesmo formato
+    de recolher_apl (incluindo "_erros")."""
+    agora = datetime.now(timezone.utc)
+
+    def iso(dt):
+        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    # desde há 12 h: apanha atrasados sem ressuscitar escalas esquecidas
+    ini, fim = iso(agora - timedelta(hours=12)), iso(agora + timedelta(hours=horas))
+    consultas = {
+        "chegadas": ("Arrivals (ETA)", {"etaFrom": ini, "etaTo": fim}),
+        "partidas": ("Departures (ETD)", {"etdFrom": ini, "etdTo": fim}),
+        "em_porto": ("In port", {"ataFrom": iso(
+            agora - timedelta(days=JANELA_PORTO_DIAS))})}
+    out = {}
+    for chave, (titulo, filtros) in consultas.items():
+        try:
+            query = urllib.parse.urlencode(
+                {"locode": porto["digitraffic_locode"], **filtros})
+            dados = _get_json(f"{API_DIGITRAFFIC}/port-call/v1/port-calls?{query}")
+            out[chave] = {"titulo": titulo, "registos": _registos_digitraffic(
+                dados["portCalls"], offset_s,
+                porto.get("digitraffic_areas_excluidas", ()))}
+        except Exception as exc:
+            print(f"[DIGITRAFFIC] {titulo}: erro: {exc}")
+            out.setdefault("_erros", []).append(f"{titulo}: {exc}")
+    return out
+
+
+def _navios_digitraffic(posicoes: list[dict], fichas: list[dict],
+                        porto: dict, agora_s: float) -> list[dict]:
+    """Função PURA: posições (GeoJSON) + fichas do AIS Digitraffic -> navios
+    do porto, no formato de _agregar_ais. Ignora posições antigas."""
+    por_mmsi = {f["mmsi"]: f for f in fichas}
+    out = []
+    for pos in posicoes:
+        lon, lat = pos["geometry"]["coordinates"][:2]
+        p = pos["properties"]
+        idade = agora_s - p.get("timestampExternal", 0) / 1000
+        if (idade > DIGITRAFFIC_AIS_IDADE_MAX_S
+                or not _bbox_contem(porto["ais_bbox"], lat, lon)):
+            continue
+        ficha = por_mmsi.get(pos["mmsi"], {})
+        nv = {"mmsi": pos["mmsi"], "lat": lat, "lon": lon,
+              "sog": p.get("sog"), "cog": p.get("cog"),
+              "nav_status": p.get("navStat"),
+              "nome": (ficha.get("name") or "").strip() or f"MMSI {pos['mmsi']}",
+              "distancia_mn": _haversine_mn(porto["latitude"],
+                                            porto["longitude"], lat, lon)}
+        _limpar_indisponiveis(nv)
+        if ficha.get("imo"):
+            nv["imo"] = str(ficha["imo"])
+        if (ficha.get("destination") or "").strip():
+            nv["destino"] = ficha["destination"].strip()
+        if ficha.get("draught"):
+            nv["calado"] = ficha["draught"] / 10  # décimos de metro
+        a, b, c, d = (ficha.get(f"referencePoint{x}") or 0 for x in "ABCD")
+        if a + b and c + d:
+            nv["loa"], nv["boca"] = a + b, c + d
+        out.append(nv)
+    out.sort(key=lambda n: n["distancia_mn"])
+    return out
+
+
+def recolher_ais_digitraffic(portos: list[dict]) -> dict:
+    """AIS Digitraffic para `portos` (2 pedidos no total): {slug: dict} no
+    contrato de recolher_ais. Nunca lança exceção."""
+    quando = datetime.now()
+    try:
+        posicoes = _get_json(f"{API_DIGITRAFFIC}/ais/v1/locations")["features"]
+        fichas = _get_json(f"{API_DIGITRAFFIC}/ais/v1/vessels")
+        return {p["slug"]: {"navios": _navios_digitraffic(
+                    posicoes, fichas, p, time.time()),
+                    "erro": None, "quando": quando, "segundos": None}
+                for p in portos}
+    except Exception as exc:
+        return {p["slug"]: {"navios": [], "erro": str(exc), "quando": quando,
+                            "segundos": None} for p in portos}
 
 
 RE_DATA_APL = re.compile(r"(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})")
@@ -1419,6 +1601,9 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
     (ver hora_porto); sem ele as horas de geração saem em UTC, rotuladas."""
     e = html.escape
     tem_apl = bool(porto.get("apl"))
+    tem_dt = bool(porto.get("digitraffic_locode"))
+    tem_escalas = tem_apl or tem_dt
+    fonte_escalas = "APL" if tem_apl else "Digitraffic"
     tem_ais = bool(porto.get("ais_bbox"))
     tem_ais_legado = tem_ais and not porto.get("ais_bbox_derivada", False)
     agora_dt = hora_porto(utc_offset_s)
@@ -1571,7 +1756,7 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
           </div>
         </div>""")
     if not cartoes:
-        cartoes = ["<p class='vazio'>No vessels in the APL data for this "
+        cartoes = ["<p class='vazio'>No vessels in the port-call data for this "
                    "window.</p>"]
 
     # --- chips de filtro por estado (JS liga-os aos data-estado acima) -----
@@ -1662,7 +1847,7 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
     aviso_apl = ""
     if erros_apl:
         hm = agora.split(" ")[-1]
-        aviso_apl = (f"<div class='aviso-apl' role='note'>⚠ APL data "
+        aviso_apl = (f"<div class='aviso-apl' role='note'>⚠ {fonte_escalas} data "
                     f"unavailable this run ({e(hm)}): partial panel "
                     f"({e('; '.join(erros_apl))}).</div>")
 
@@ -1805,8 +1990,11 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
             nota_indet = (f"<p class='vazio'>{n_indeterminado} other vessel"
                          f"{plural} moving nearby (direction unclear).</p>")
         hhmm_mov = hora_porto(utc_offset_s, ais["quando"]).strftime("%H:%M")
+        janela_mov = (f"~{ais['segundos']} s window" if ais.get("segundos")
+                      else "positions from the last "
+                           f"{DIGITRAFFIC_AIS_IDADE_MAX_S // 60} min")
         cab_mov = (f"<p class='sub-ais'>AIS snapshot at {hhmm_mov}, "
-                  f"~{ais.get('segundos', 60)} s window. In port/anchored "
+                  f"{janela_mov}. In port/anchored "
                   "uses the vessel's declared status when available; "
                   "arriving/departing is still inferred from instantaneous "
                   "heading — snapshot, not tracking.</p>")
@@ -1825,11 +2013,13 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
 
     # --- secções condicionais: APL só em portos com apl=true; AIS só com
     # ais_bbox no catálogo -------------------------------------------------
+    credito_dt = (" Port calls / AIS: Fintraffic / digitraffic.fi, licence "
+                  "CC BY 4.0." if tem_dt or porto.get("ais_digitraffic") else "")
     seccoes_apl = ""
-    if tem_apl:
+    if tem_escalas:
         seccoes_apl = f"""
 <section aria-labelledby="nav-titulo" data-perecivel>
- <h2 id="nav-titulo">Vessels (APL ETA/ETD) in the forecast window</h2>
+ <h2 id="nav-titulo">Vessels ({fonte_escalas} ETA/ETD) in the forecast window</h2>
  {chips_filtro_html}
  {''.join(cartoes)}
 </section>
@@ -2010,7 +2200,7 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
 <header>
  <div class="sub"><a href="../index.html">← All ports</a></div>
  <h1>{e(nome_pagina)}</h1>
- <div class="sub">Updated at {agora} ({rot_fuso}) · Open-Meteo Marine{' + APL' if tem_apl else ''} ·
+ <div class="sub">Updated at {agora} ({rot_fuso}) · Open-Meteo Marine{' + ' + fonte_escalas if tem_escalas else ''} ·
  editable thresholds</div>
 </header>
 {HTML_AVISO_ANTIGO}
@@ -2018,7 +2208,7 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
 It does not replace port authorities, VTS, pilotage, official tide tables or
 local regulations. All thresholds are generic placeholders, not validated for
 any specific port.</div>
-{aviso_apl if tem_apl else ''}
+{aviso_apl if tem_escalas else ''}
 
 <main aria-label="Port approach windows panel">
 <section aria-labelledby="tl-titulo">
@@ -2054,12 +2244,12 @@ any specific port.</div>
  <th>Source</th></tr></thead>
  <tbody>{linhas_regras}</tbody></table>
  </div>
- <ul>{notas}</ul>
+ {f'<ul>{notas}</ul>' if notas else ''}
 </section>
 </main>
 
 <footer>All times are local port time. Sea level: Open-Meteo model (not an
-official tide table).{' APL data © Administração do Porto de Lisboa.' if tem_apl else ''}
+official tide table).{' APL data © Administração do Porto de Lisboa.' if tem_apl else ''}{credito_dt}
 Personal project, open source.</footer>
 {JS_ATUALIDADE}
 {JS_PAINEL}
@@ -2108,7 +2298,7 @@ def gerar_html_landing(resultados, regras) -> str:
             elif r["proxima_verde"]:
                 estado_txt = f"next green window: {r['proxima_verde']}"
             else:
-                estado_txt = "no green window in 72 h"
+                estado_txt = "no green window in the forecast"
             filtro = f"{porto['nome']} {nome_pais}".lower()
             corpo = (
                 f"<span class='farol' style='background:{cor}' "
@@ -2123,8 +2313,13 @@ def gerar_html_landing(resultados, regras) -> str:
                     f"<div class='cartao cartao-sem-dados' "
                     f"data-filtro=\"{e(filtro)}\">{corpo}</div>")
             else:
+                # estados hora a hora: o browser recalcula o texto ao abrir
+                estados = "".join(str(s) for s in r.get("estados") or [])
+                dados = (f"data-estados='{estados}' data-inicio='{r['inicio']}' "
+                         f"data-offset-s='{r.get('offset_s') or 0}' "
+                         if estados else "")
                 cartoes.append(
-                    f"<a class='cartao' href='ports/{porto['slug']}.html' "
+                    f"<a class='cartao' href='ports/{porto['slug']}.html' {dados}"
                     f"data-filtro=\"{e(filtro)}\">{corpo}</a>")
         seccoes.append(
             f"<section class='pais' data-pais=\"{e(nome_pais.lower())}\">"
@@ -2206,6 +2401,36 @@ Personal project, open source.</footer>
 {JS_ATUALIDADE}
 <script>
 (function () {{
+  // o texto dos cartões foi escrito na geração; recalcula-o para a hora
+  // atual de cada porto (mesma lógica de resumo_landing)
+  var CORES = {json.dumps([COR[i] for i in range(4)])};
+  var DIAS = {json.dumps(["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"])};
+  function atualizar() {{
+    if (document.body.classList.contains('desatualizado')) {{ return; }}
+    Array.prototype.slice.call(document.querySelectorAll('[data-estados]'))
+      .forEach(function (c) {{
+        var s = c.dataset.estados;
+        var ini = Date.parse(c.dataset.inicio + ':00Z');
+        var i = Math.floor((Date.now() + Number(c.dataset.offsetS) * 1000 - ini)
+                           / 3600000);
+        var est = i >= 0 && i < s.length ? Number(s[i]) : 3;
+        var prox = s.indexOf('0', Math.max(i, 0));
+        var janela = '';
+        if (prox !== -1) {{
+          var d = new Date(ini + prox * 3600000);
+          janela = 'next green window: ' + DIAS[d.getUTCDay()] + ' ' +
+                   String(d.getUTCHours()).padStart(2, '0') + ':00';
+        }}
+        var txt = est === 0 ? 'green window: now'
+          : est === 3 ? 'insufficient data now' + (janela && ' · ' + janela)
+          : janela || 'no green window in the forecast';
+        c.querySelector('.cartao-estado').textContent = txt;
+        c.querySelector('.farol').style.background = CORES[est];
+      }});
+  }}
+  atualizar();
+  setInterval(atualizar, 60000);
+
   var campo = document.getElementById('filtro');
   var cartoes = Array.prototype.slice.call(document.querySelectorAll('.cartao'));
   var paises = Array.prototype.slice.call(document.querySelectorAll('section.pais'));
@@ -2228,7 +2453,7 @@ Personal project, open source.</footer>
 def main() -> None:
     p = argparse.ArgumentParser(description="Port Approach Windows — Europe")
     p.add_argument("--sem-apl", action="store_true",
-                   help="saltar consulta à API APL (só meteo-mar)")
+                   help="saltar escalas (APL e Digitraffic)")
     p.add_argument("--horas", type=int, default=72,
                    help="horizonte de previsão em horas (defeito 72)")
     p.add_argument("--sem-ais", action="store_true",
@@ -2276,6 +2501,15 @@ def main() -> None:
               f"recebidas, {ais_diag['com_posicao']} com posição "
               f"({ais_diag['tentativas']} tentativa(s))")
 
+    if not args.sem_ais:
+        # estes portos têm AIS público sem chave; só substitui o aisstream
+        # se correr bem
+        portos_dt = [pt for pt in portos if pt.get("ais_digitraffic")]
+        if portos_dt:
+            for slug, dados in recolher_ais_digitraffic(portos_dt).items():
+                if dados["erro"] is None or slug not in ais_por_slug:
+                    ais_por_slug[slug] = dados
+
     (RAIZ / "ports").mkdir(exist_ok=True)
 
     # Meteo-mar em LOTE para todos os portos desta corrida, ANTES do loop —
@@ -2293,13 +2527,19 @@ def main() -> None:
             previsao = meteo_por_slug[slug]
             if isinstance(previsao, Exception):
                 raise previsao
-            avaliacoes = [avaliar_hora(h, regras) for h in previsao]
+            regras_p = regras_do_porto(regras, porto)
+            avaliacoes = [avaliar_hora(h, regras_p) for h in previsao]
 
             apl, navios = {}, []
             if porto.get("apl") and not args.sem_apl:
                 apl = recolher_apl(args.horas)
                 navios = extrair_navios(apl)
                 print(f"[{slug}] {len(navios)} navios da API APL")
+            elif porto.get("digitraffic_locode") and not args.sem_apl:
+                apl = recolher_escalas_digitraffic(porto, args.horas,
+                                                   offsets.get(slug))
+                navios = extrair_navios(apl)
+                print(f"[{slug}] {len(navios)} navios do Digitraffic")
 
             ais = ais_por_slug.get(slug)
             if ais is not None:
@@ -2310,14 +2550,17 @@ def main() -> None:
 
             (RAIZ / "ports" / f"{slug}.html").write_text(
                 gerar_html_porto(porto, previsao, avaliacoes, navios, apl,
-                                 regras, ais=ais,
+                                 regras_p, ais=ais,
                                  utc_offset_s=offsets.get(slug)),
                 encoding="utf-8")
 
             estado_atual, proxima_verde = resumo_landing(
                 previsao, avaliacoes, hora_porto(offsets.get(slug)))
             resultados.append({"porto": porto, "estado_atual": estado_atual,
-                               "proxima_verde": proxima_verde, "erro": None})
+                               "proxima_verde": proxima_verde, "erro": None,
+                               "estados": [a[0] for a in avaliacoes],
+                               "inicio": previsao[0]["tempo"],
+                               "offset_s": offsets.get(slug)})
             print(f"[{slug}] OK — estado atual "
                   f"{ESTADO_NOME[estado_atual]}")
         except Exception as exc:
