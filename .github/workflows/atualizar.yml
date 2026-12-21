@@ -2,7 +2,11 @@ name: Atualizar Port Approach Windows
 
 on:
   schedule:
-    - cron: "*/30 * * * *"   # a cada 30 min (UTC); ajustar à vontade
+    # O GitHub atrasa/salta agendamentos: na prática corre a cada ~4 h.
+    # Fora dos minutos :00/:30, que são os mais congestionados.
+    - cron: "7,37 * * * *"
+  push:
+    branches: [main]          # publica logo após cada merge
   workflow_dispatch:          # botão manual "Run workflow"
 
 permissions:
@@ -39,6 +43,18 @@ jobs:
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site
+
+  # O GitHub desativa workflows agendados após 60 dias sem commits (aconteceu
+  # a 2026-09-18). Chamar "enable" a cada corrida é a técnica corrente para
+  # reiniciar essa contagem; só se confirma passados 60 dias sem commits.
+  manter-ativo:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/atualizar.yml/enable"
 
   deploy:
     needs: build

@@ -34,7 +34,8 @@ uma página de detalhe por porto (`ports/<slug>.html`). Fontes:
    projeto permitem: um snapshot de movimentos em direto, não um horário
    agendado. Lisboa mantém, por cima, o ETA/ETD autoritativo da APL.
 
-Publicação: GitHub Actions corre o script a cada 30 min e publica em
+Publicação: GitHub Actions corre o script de 30 em 30 min (na prática
+~4 h: o GitHub atrasa/salta agendamentos) e após cada push a main, e publica em
 GitHub Pages (`index.html` + `ports/`). O utilizador final abre um link no
 telemóvel.
 
@@ -309,12 +310,23 @@ publicar.
       `SEM_DADOS` ("insufficient data", cinzento, `?`) se alguma regra não
       puder ser avaliada e nenhuma disparar; âmbar/vermelho prevalecem
       (`_pior`/`_GRAVIDADE` — nunca combinar estados com `max()`).
-- [ ] O texto dos cartões da landing ("green window: now") é o da hora de
-      geração, que pode ter várias horas; só as páginas de porto recalculam
-      o "Now" no browser.
-- [ ] As `[notas_regulamentares]` são específicas de Lisboa mas aparecem em
-      todos os portos (assinaladas como tal) — notas por porto são trabalho
-      futuro.
+- [x] Cartões da landing recalculados no browser a partir de
+      `data-estados` (mesma lógica de `resumo_landing` — manter a par).
+- [x] Overrides por porto (2026-12-21): `[porto.regras.<id>]` em
+      `portos.toml`, aplicadas por `regras_do_porto`. Só Lisboa usa (setor
+      W/SW do swell; nos outros a regra não tem setor). FALTAM os valores
+      validados por porto — não inventar.
+- [x] Digitraffic (Finlândia, sem chave, CC BY 4.0): escalas agendadas de
+      Helsínquia e AIS de Helsínquia/Talin, convertidos para o formato da
+      APL/`_agregar_ais`. Estocolmo tem cobertura quase nula — não ligado.
+      Barcelona tem dados abertos de escalas (opendata.portdebarcelona.cat,
+      horários), mas bloqueou pedidos automáticos ao tentar validar.
+- [x] UKC por avaliar (sem calado ou sem profundidade no catálogo) limita o
+      navio a "conditional GO"; nunca GO.
+- [ ] O job `manter-ativo` do CI tenta evitar a desativação aos 60 dias; só
+      se confirma passado esse tempo sem commits.
+- [x] As `[notas_regulamentares]` e a regra RO-RO são específicas de Lisboa
+      e só aparecem lá (`portos = [...]`); notas de outros portos: por fazer.
 - [x] ~~Passo "Gerar painel" do CI a demorar 7+ minutos~~ — resolvido
       2026-07-19: causa era a recolha meteo-mar (`recolher_meteomar`) a
       fazer 2 pedidos HTTP sequenciais ao Open-Meteo POR PORTO (~104

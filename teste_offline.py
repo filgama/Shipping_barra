@@ -89,6 +89,124 @@ def teste_navio_sem_nivel_mar():
     assert estado == jb.SEM_DADOS and any("sea level" in m for m in motivos)
 
 
+def teste_regras_do_porto():
+    regras = {"regra": [{"id": "swell", "ambar": 2.5, "vermelho": 3.5}],
+              "regra_navio": [{"id": "a", "portos": ["lisboa"]}, {"id": "b"}],
+              "notas_regulamentares": {"portos": ["lisboa"], "itens": ["x"]}}
+    lx = jb.regras_do_porto(regras, {"slug": "lisboa", "regras": {
+        "swell": {"dir_min": 190, "ambar": 2.0}}})
+    assert lx["regra"] == [{"id": "swell", "ambar": 2.0, "vermelho": 3.5,
+                            "dir_min": 190}]
+    assert len(lx["regra_navio"]) == 2 and lx["notas_regulamentares"]["itens"]
+    outro = jb.regras_do_porto(regras, {"slug": "gdansk"})
+    assert outro["regra"] == regras["regra"]          # original intacto
+    assert [r["id"] for r in outro["regra_navio"]] == ["b"]
+    assert outro["notas_regulamentares"] == {}
+    try:
+        jb.regras_do_porto(regras, {"slug": "x", "regras": {"typo": {}}})
+        raise AssertionError("override desconhecido devia falhar")
+    except ValueError:
+        pass
+
+
+def teste_catalogo_real_com_regras_reais():
+    regras = jb.carregar_regras()
+    norte = {"swell_altura": 3.0, "swell_dir": 0.0, "swell_periodo": 8.0,
+             "onda_altura": 1.0, "vento_kn": 5.0, "rajada_kn": 8.0,
+             "visibilidade_m": 20000.0, "corrente_kn": 0.2}
+    estado = {p["slug"]: jb.avaliar_hora(norte, jb.regras_do_porto(regras, p))[0]
+              for p in jb.carregar_portos()}
+    # swell de norte: conta em Gdansk, fora do setor W/SW em Lisboa
+    assert estado["gdansk"] == 1 and estado["lisboa"] == 0
+
+
+def teste_ais_indisponivel():
+    nv = {"sog": 102.3, "cog": 360.0}
+    jb._limpar_indisponiveis(nv)
+    assert nv == {"sog": None, "cog": None}
+    nv = {"sog": 0.0, "cog": 359.9}
+    jb._limpar_indisponiveis(nv)
+    assert nv == {"sog": 0.0, "cog": 359.9}
+
+
+def teste_estofa_ao_minuto():
+    prev = previsao_fixa()  # PM às 02h
+    avals = [jb.avaliar_hora(h, REGRAS) for h in prev]
+    estofas = jb.detetar_estofas(prev, REGRAS)
+    def nota(h, m):
+        return jb.avaliar_navio(
+            {"momento": datetime(2026, 7, 18, h, m), "calado": 5.0, "tipo": ""},
+            prev, avals, REGRAS, estofas, profundidade_zh=15.0)[2]
+    assert "within 30 min" in nota(1, 30)
+    assert "within 40 min" in nota(2, 40)
+    assert "outside" in nota(2, 50)
+
+
+def teste_ukc_por_avaliar_nunca_e_go():
+    prev = previsao_fixa()
+    avals = [jb.avaliar_hora(h, REGRAS) for h in prev]
+    def estado(calado, prof):
+        return jb.avaliar_navio(
+            {"momento": datetime(2026, 7, 18, 0, 0), "calado": calado,
+             "tipo": ""}, prev, avals, REGRAS, [], profundidade_zh=prof)[0]
+    assert estado(5.0, 15.0) == 0
+    assert estado(None, 15.0) == estado(5.0, None) == estado(None, None) == 1
+
+
+def teste_digitraffic_escalas():
+    area = {"portAreaName": "Vuosaari", "eta": "2026-12-21T22:30:00.000Z",
+            "ata": None, "etd": "2026-12-22T04:00:00.000Z", "atd": None,
+            "arrivalDraught": 6.8, "departureDraught": 0.0}
+    escala = {"vesselName": "FINBO", "imoLloyds": 9181106,
+              "vesselTypeCode": 40,
+              "portAreaDetails": [area, dict(area, portAreaName="Loviisa")]}
+    regs = jb._registos_digitraffic([escala], 7200, ["Loviisa"])
+    assert len(regs) == 1
+    navios = jb.extrair_navios({"chegadas": {"registos": regs},
+                                "partidas": {"registos": regs}})
+    assert navios[0]["momento"] == datetime(2026, 12, 22, 0, 30)  # hora local
+    assert navios[0]["calado"] == 6.8 and navios[0]["tipo"] == "Ro-Ro"
+    assert navios[1]["sentido"] == "saída" and navios[1]["calado"] is None
+    chegou = [dict(regs[0], ata="2026-12-21 23:00")]
+    assert len(jb.filtrar_em_porto(chegou, datetime(2026, 12, 22))) == 1
+
+
+def teste_digitraffic_ais():
+    porto = {"latitude": 60.12, "longitude": 24.95,
+             "ais_bbox": [[[59.87, 24.70], [60.37, 25.20]]]}
+    def pos(mmsi, lat, idade_s, sog=10.0):
+        return {"mmsi": mmsi, "geometry": {"coordinates": [24.95, lat]},
+                "properties": {"sog": sog, "cog": 0.0, "navStat": 0,
+                               "timestampExternal": (100000 - idade_s) * 1000}}
+    fichas = [{"mmsi": 1, "name": "A", "imo": 9181106, "draught": 55,
+               "destination": "FIHEL", "referencePointA": 144,
+               "referencePointB": 25, "referencePointC": 20,
+               "referencePointD": 7}]
+    navios = jb._navios_digitraffic(
+        [pos(1, 60.0, 60), pos(2, 60.1, 9999), pos(3, 58.0, 60),
+         pos(4, 60.11, 60, sog=102.3)], fichas, porto, 100000)
+    assert [n["mmsi"] for n in navios] == [4, 1]   # antigo e longe fora
+    assert navios[0]["sog"] is None and navios[0]["nome"] == "MMSI 4"
+    a = navios[1]
+    assert (a["calado"], a["loa"], a["boca"], a["imo"]) == (5.5, 169, 27, "9181106")
+
+
+def teste_html_digitraffic():
+    prev = previsao_fixa()
+    avals = [jb.avaliar_hora(h, REGRAS) for h in prev]
+    porto = {"slug": "helsinki", "nome": "Helsinki", "pais": "FI",
+             "bandeira": "", "latitude": 60.12, "longitude": 24.95,
+             "ais_bbox": [[[59.87, 24.70], [60.37, 25.20]]],
+             "ais_bbox_derivada": True, "digitraffic_locode": "FIHEL"}
+    ais = {"navios": [], "erro": None, "segundos": None,
+           "quando": datetime(2026, 7, 18, 0, 0)}
+    out = jb.gerar_html_porto(porto, prev, avals, [], {}, REGRAS, ais=ais,
+                              utc_offset_s=7200)
+    assert "Vessels (Digitraffic ETA/ETD)" in out and "CC BY 4.0" in out
+    assert "positions from the last 30 min" in out
+    assert "APL data" not in out
+
+
 def teste_hora_porto():
     utc = datetime(2026, 7, 18, 22, 30, tzinfo=timezone.utc)
     assert jb.hora_porto(10800, utc) == datetime(2026, 7, 19, 1, 30)
@@ -880,7 +998,11 @@ def teste_com_tentativas():
 
 
 TESTES = [teste_avaliar_hora_basico, teste_avaliar_hora_sem_dados,
-          teste_navio_sem_nivel_mar, teste_hora_porto, teste_resumo_landing,
+          teste_navio_sem_nivel_mar, teste_regras_do_porto,
+          teste_catalogo_real_com_regras_reais, teste_ais_indisponivel,
+          teste_estofa_ao_minuto, teste_ukc_por_avaliar_nunca_e_go,
+          teste_digitraffic_escalas, teste_digitraffic_ais,
+          teste_html_digitraffic, teste_hora_porto, teste_resumo_landing,
           teste_offsets_do_lote, teste_html_atualidade_e_fuso,
           teste_setor_circular, teste_ukc,
           teste_ukc_margem_ondulacao, teste_sentido_abaixo,
