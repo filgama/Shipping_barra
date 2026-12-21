@@ -210,9 +210,11 @@ barra em texto ou código — se falta um dado, marcar `PLACEHOLDER`.
   (~250 linhas) e a geração de HTML (`gerar_html_porto`+`gerar_html_landing`)).
   Sem frameworks nem dependências externas; stdlib apenas (3.11+: `tomllib`).
 - HTML gerado por f-string no próprio script; sem templates externos.
-  Design tokens: tinta `#1B2A38`, água `#DCEBF1`, papel `#F7F5EF`,
-  magenta `#B0257C`; estados verde `#1E7A5A` / âmbar `#E2B93B` /
-  vermelho `#C0392B`.
+  Design (2026-12-21): CSS em `CSS_BASE`/`CSS_PORTO`/`CSS_LANDING`. Fundo
+  branco, mar `#0B3350`, tinta `#0C2536`, magenta `#B0257C` só para "agora" e
+  placeholders; estados (`COR`) verde `#1B7F53` / âmbar `#F2B632` / vermelho
+  `#C7362B` / sem dados `#5C6E7C`. A cor cheia é reservada ao estado; sem
+  caixas à volta das secções. `PASSO_HORA` alinha células e curvas.
 - Falhas de rede degradam com aviso, nunca com crash silencioso: painel
   parcial é aceitável, painel enganador não é.
 
