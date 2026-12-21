@@ -207,6 +207,33 @@ def teste_html_digitraffic():
     assert "APL data" not in out
 
 
+def teste_timeline_e_curvas_alinhadas():
+    prev = previsao_fixa()
+    avals = [jb.avaliar_hora(h, REGRAS) for h in prev]
+    out = jb.gerar_html_porto(PORTO_TESTE, prev, avals, [], {}, REGRAS)
+    largura = len(prev) * jb.PASSO_HORA
+    assert f"--passo:{jb.PASSO_HORA}px" in out
+    assert out.count(f"width='{largura}'") == 3   # maré, vento, ondas
+
+
+def teste_tira_estados():
+    assert jb._tira_estados([]) == ""
+    t = jb._tira_estados([0, 0, 2, 2])
+    assert f"{jb.COR[0]} 0.00% 50.00%,{jb.COR[2]} 50.00% 100.00%" in t
+    # deslocada no eixo comum: 24 h vazias antes de 24 h verdes
+    t = jb._tira_estados([0] * 24, 24, 48)
+    assert f"transparent 0% 50.00%,{jb.COR[0]} 50.00% 100.00%" in t
+    base = {"erro": None, "estado_atual": 0, "proxima_verde": "now",
+            "utc_offset_s": 0, "estados": [0] * 24}
+    out = jb.gerar_html_landing(
+        [dict(base, porto=PORTO_TESTE, inicio="2026-12-21T00:00"),
+         dict(base, porto=dict(PORTO_TESTE, slug="b"),
+              inicio="2026-12-22T00:00")], REGRAS)
+    assert "--dias:2" in out and "Mon 21" in out and "Tue 22" in out
+    assert "data-antes='0' data-total='48'" in out
+    assert "data-antes='24' data-total='48'" in out
+
+
 def teste_hora_porto():
     utc = datetime(2026, 7, 18, 22, 30, tzinfo=timezone.utc)
     assert jb.hora_porto(10800, utc) == datetime(2026, 7, 19, 1, 30)
@@ -248,7 +275,7 @@ def teste_html_atualidade_e_fuso():
     landing = jb.gerar_html_landing(
         [{"porto": PORTO_TESTE, "estado_atual": jb.SEM_DADOS,
           "proxima_verde": None, "erro": None}], regras)
-    assert "insufficient data now" in landing
+    assert "Insufficient data" in landing
     for pagina in (out, landing):
         assert "data-idade-max-h='7'" in pagina and "data-gerado='" in pagina
         assert 'id="aviso-antigo"' in pagina
@@ -881,9 +908,9 @@ def teste_html_landing():
     out = jb.gerar_html_landing(resultados, REGRAS)
     assert "Port Approach Windows — Europe" in out
     assert "href='ports/lisboa.html'" in out and "Portugal" in out
-    assert "green window: now" in out
-    assert "no data this run" in out and "Netherlands" in out
-    assert "next green window: Sat 14:00" in out and "Germany" in out
+    assert "GO now" in out
+    assert "No data in this update" in out and "Netherlands" in out
+    assert "GO from Sat 14:00" in out and "Germany" in out
     # porto com erro nesta corrida: sem página gerada, não pode ligar (404)
     assert "href='ports/rotterdam.html'" not in out
     assert "cartao-sem-dados" in out
@@ -1002,7 +1029,8 @@ TESTES = [teste_avaliar_hora_basico, teste_avaliar_hora_sem_dados,
           teste_catalogo_real_com_regras_reais, teste_ais_indisponivel,
           teste_estofa_ao_minuto, teste_ukc_por_avaliar_nunca_e_go,
           teste_digitraffic_escalas, teste_digitraffic_ais,
-          teste_html_digitraffic, teste_hora_porto, teste_resumo_landing,
+          teste_html_digitraffic, teste_timeline_e_curvas_alinhadas,
+          teste_tira_estados, teste_hora_porto, teste_resumo_landing,
           teste_offsets_do_lote, teste_html_atualidade_e_fuso,
           teste_setor_circular, teste_ukc,
           teste_ukc_margem_ondulacao, teste_sentido_abaixo,

@@ -1370,7 +1370,12 @@ def filtrar_em_porto(registos, agora=None) -> list[dict]:
 # ---------------------------------------------------------------------------
 # Painel HTML (mobile-first)
 # ---------------------------------------------------------------------------
-def gerar_svg_serie(previsao, campo, classe, altura=56, passo=24,
+# Largura de uma hora na timeline (px). Células, marcadores e curvas usam
+# todos este valor — é o que os mantém alinhados.
+PASSO_HORA = 30
+
+
+def gerar_svg_serie(previsao, campo, classe, altura=56, passo=PASSO_HORA,
                     marcar_extremos=False, linha_zero=False,
                     extra_campo=None) -> str:
     """Sparkline genérica alinhada à timeline (um `passo` px por hora, mesmo
@@ -1389,7 +1394,7 @@ def gerar_svg_serie(previsao, campo, classe, altura=56, passo=24,
     todos = [v for _, v in pares] + [v for _, v in extra_pares]
     vmin, vmax = min(todos), max(todos)
     amp = (vmax - vmin) or 1.0
-    m_topo, m_base = 14, 8
+    m_topo, m_base = (22, 20) if marcar_extremos else (6, 6)
     util = altura - m_topo - m_base
 
     def xy(i, v):
@@ -1410,7 +1415,7 @@ def gerar_svg_serie(previsao, campo, classe, altura=56, passo=24,
             if not (pm or bm):
                 continue
             x, y = xy(i, v)
-            dy = -4 if pm else 12
+            dy = -7 if pm else 16
             marcas.append(f"<text x='{x:.0f}' y='{y + dy:.1f}' "
                           f"text-anchor='middle' class='{classe}-rot'>"
                           f"{previsao[i]['tempo'][11:13]}h {v:+.1f}</text>")
@@ -1420,14 +1425,19 @@ def gerar_svg_serie(previsao, campo, classe, altura=56, passo=24,
         y0 = m_topo + vmax / amp * util
         linha0 = (f"<line x1='0' y1='{y0:.1f}' x2='{largura}' "
                   f"y2='{y0:.1f}' class='{classe}-msl'/>")
+    area = ""
+    if classe == "mare":
+        base = f"{xy(pares[-1][0], 0)[0]:.0f},{altura} {xy(pares[0][0], 0)[0]:.0f},{altura}"
+        pts = " ".join(f"{x:.0f},{y:.1f}" for x, y in (xy(i, v) for i, v in pares))
+        area = f"<polygon points='{pts} {base}' class='mare-area'/>"
     extra_svg = polilinha(extra_pares, f"{classe}-linha2") if extra_pares else ""
     return (f"<svg class='{classe}' width='{largura}' height='{altura}' "
-            f"viewBox='0 0 {largura} {altura}'>{linha0}"
+            f"viewBox='0 0 {largura} {altura}' aria-hidden='true'>{area}{linha0}"
             f"{polilinha(pares, classe + '-linha')}{extra_svg}"
             f"{''.join(marcas)}</svg>")
 
 
-def gerar_svg_mare(previsao, passo=24, alto=56) -> str:
+def gerar_svg_mare(previsao, passo=PASSO_HORA, alto=84) -> str:
     """Curva do nível do mar (modelo, rel. MSL) alinhada à timeline, com
     PM/BM anotadas — wrapper de compatibilidade sobre gerar_svg_serie
     (output idêntico ao da implementação original)."""
@@ -1435,7 +1445,7 @@ def gerar_svg_mare(previsao, passo=24, alto=56) -> str:
                            passo=passo, marcar_extremos=True, linha_zero=True)
 
 
-COR = {0: "#1E7A5A", 1: "#E2B93B", 2: "#C0392B", SEM_DADOS: "#5C6E7C"}
+COR = {0: "#1B7F53", 1: "#F2B632", 2: "#C7362B", SEM_DADOS: "#5C6E7C"}
 
 # Favicon inline (sem ficheiros externos): círculo verde/âmbar simples.
 _FAVICON_SVG = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'>"
@@ -1492,7 +1502,8 @@ CSS_ATUALIDADE = """
                  font-size:14px; padding:10px 16px; }
  .desatualizado .farol, .desatualizado .cel { background:#5C6E7C !important; }
  .desatualizado .glifo, .desatualizado .marcadores-navios,
- .desatualizado #resumo-agora,
+ .desatualizado #resumo-agora, .desatualizado .contagens,
+ .desatualizado .tira, .desatualizado .eixo,
  .desatualizado section[data-perecivel] { display:none; }
 """
 
@@ -1515,16 +1526,17 @@ JS_PAINEL = """
   var det = document.getElementById('detalhe');
   var cels = Array.prototype.slice.call(document.querySelectorAll('.cel'));
   function linha(rotulo, valor) {
-    return valor ? '<div class="det-linha"><b>' + rotulo + ':</b> ' +
+    return valor ? '<div class="det-linha"><b>' + rotulo + '</b> ' +
            valor + '</div>' : '';
   }
   function mostrar(c) {
     cels.forEach(function (x) { x.classList.remove('sel'); });
     c.classList.add('sel');
     var t = c.dataset.t;
-    var partes = ['<div class="det-cab"><b>' + t.slice(8, 10) + '/' +
-                  t.slice(5, 7) + ' ' + t.slice(11, 13) + 'h</b> — ' +
-                  c.dataset.rotulo + '</div>'];
+    var dia = new Date(t + ':00Z').toLocaleDateString('en-GB',
+      { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'UTC' });
+    var partes = ['<div class="det-cab"><b>' + dia + ', ' + t.slice(11, 16) +
+                  '</b><br>' + c.dataset.rotulo + '</div>'];
     if (c.dataset.motivos) {
       partes.push('<div class="det-mot">' + c.dataset.motivos + '</div>');
     }
@@ -1550,10 +1562,12 @@ JS_PAINEL = """
     atual.scrollIntoView({ inline: 'center', block: 'nearest' });
     mostrar(atual);
     // o texto "Now" foi escrito na geração, que pode ter horas
-    var res = document.getElementById('resumo-estado');
-    if (res) {
-      res.textContent = 'Now: ' + atual.dataset.rotulo + ' — ' +
-        (atual.dataset.motivos || 'conditions within thresholds');
+    var res = document.getElementById('resumo-agora');
+    if (res && document.getElementById('resumo-estado')) {
+      res.dataset.estado = atual.dataset.estado;
+      document.getElementById('resumo-estado').textContent = atual.dataset.rotulo;
+      document.getElementById('resumo-motivo').textContent =
+        atual.dataset.motivos || 'Conditions within thresholds.';
     }
   }
 
@@ -1584,6 +1598,189 @@ JS_PAINEL = """
   });
 })();
 </script>"""
+
+
+# ---------------------------------------------------------------------------
+# CSS (partilhado + um bloco por tipo de página). Só fontes do sistema: a
+# página não carrega nada de fora.
+# ---------------------------------------------------------------------------
+CSS_BASE = """
+ :root { --tinta:#0C2536; --suave:#4C6272; --fundo:#FFFFFF; --realce:#EAF2F6;
+         --linha:#D3DFE6; --mar:#0B3350; --mag:#B0257C;
+         --verde:#1B7F53; --ambar:#F2B632; --vermelho:#C7362B; }
+ * { box-sizing:border-box; }
+ body { margin:0; background:var(--fundo); color:var(--tinta); line-height:1.45;
+        font-family:"Avenir Next","Segoe UI Variable","Segoe UI",system-ui,sans-serif;
+        font-size:16px; font-variant-numeric:tabular-nums;
+        -webkit-text-size-adjust:100%; }
+ .dentro, main, footer { max-width:1040px; margin:0 auto; padding:0 16px; }
+ header { background:var(--mar); color:#fff; padding:18px 0 16px; }
+ h1 { margin:0; line-height:1.1; font-weight:700; letter-spacing:-.01em; }
+ h2 { font-size:21px; line-height:1.2; margin:0 0 12px; font-weight:700; }
+ .sub { font-size:14px; color:#BFD5E3; }
+ .aviso { background:#071F31; color:#fff; font-size:14px; padding:10px 0; }
+ a { color:inherit; }
+ :focus-visible { outline:3px solid var(--mag); outline-offset:2px; }
+ .farol { flex:0 0 14px; height:14px; border-radius:50%; }
+ footer { font-size:13px; color:var(--suave); padding-top:20px;
+          padding-bottom:32px; }
+ .hide { display:none !important; }
+ @media (prefers-color-scheme: dark) {
+  :root { --tinta:#E8F0F5; --suave:#9DB4C3; --fundo:#071823; --realce:#0F2A3B;
+          --linha:#1F3F53; --mar:#0B3350; --mag:#F07ABF; }
+ }
+ @media (prefers-reduced-motion: reduce) { * { scroll-behavior:auto !important; } }
+"""
+
+CSS_PORTO = """
+ html { scroll-behavior:smooth; }
+ h1 { font-size:clamp(32px, 9vw, 48px); margin:6px 0 4px; }
+ header a { display:inline-block; padding:6px 0; }
+ .resumo-agora { color:#fff; padding:20px 0 22px; background:#5C6E7C; }
+ .resumo-agora[data-estado=verde] { background:var(--verde); }
+ .resumo-agora[data-estado=ambar] { background:var(--ambar); color:#0C2536; }
+ .resumo-agora[data-estado=vermelho] { background:var(--vermelho); }
+ .resumo-agora p { margin:0; max-width:62ch; }
+ .resumo-agora .estado-grande { font-size:clamp(40px, 12vw, 68px); font-weight:700;
+                 line-height:1; letter-spacing:-.025em; margin:2px 0 10px; }
+ .resumo-agora .janelas { margin-top:12px; font-weight:600; }
+ .resumo-agora .janelas span { display:block; }
+ section { padding:28px 0; border-bottom:1px solid var(--linha); }
+ .scroll { overflow-x:auto; }
+ .grafico { margin:0 -16px; padding:0 16px 8px; }
+ .timeline, .marcadores-navios, .dias { display:flex; }
+ .dias span { flex:none; font-size:14px; font-weight:600; border-left:1px solid var(--suave);
+              padding:0 0 4px 6px; white-space:nowrap; overflow:hidden; }
+ .cel { flex:0 0 var(--passo); height:64px; position:relative; border:0; padding:0;
+        border-right:1px solid var(--fundo); border-radius:0; color:#fff; font:inherit;
+        cursor:pointer; -webkit-tap-highlight-color:transparent; }
+ .cel-a { color:#0C2536; }
+ .cel .hh { position:absolute; inset:auto 0 0; height:22px; line-height:22px;
+            text-align:center; font-size:12px; font-weight:600; }
+ .cel-noite .hh { background:rgba(4,20,32,.62); color:#fff; }
+ .cel .glifo { position:absolute; top:3px; left:0; right:0; text-align:center;
+               font-size:12px; }
+ .cel .marca-estofa { position:absolute; top:22px; left:0; right:0;
+                      text-align:center; font-size:11px; font-weight:700; }
+ .cel:focus-visible { z-index:2; }
+ .cel.agora { box-shadow:inset 0 0 0 3px var(--mag); }
+ .cel.sel::after { content:''; position:absolute; left:0; right:0; bottom:-6px;
+                   height:4px; background:var(--tinta); }
+ .nm-slot { flex:0 0 var(--passo); height:26px; font-size:14px; line-height:26px;
+            text-align:center; }
+ button.nm-marca { border:0; background:none; font-family:inherit; padding:0;
+                   cursor:pointer; white-space:nowrap; }
+ .nm-marca sup { font-size:10px; }
+ .faixa { width:max-content; margin-top:12px; }
+ .faixa-rotulo { position:sticky; left:0; display:inline-block; font-size:13px;
+                 color:var(--suave); }
+ .faixa svg { display:block; overflow:visible; }
+ .mare-area { fill:#3B8DB8; opacity:.22; }
+ .mare-linha, .vento-linha, .onda-linha { fill:none; stroke:#3B8DB8; stroke-width:2; }
+ .vento-linha2 { fill:none; stroke:#3B8DB8; stroke-width:1.5; stroke-dasharray:4 3; }
+ .mare-rot { font-size:12px; font-weight:600; fill:currentColor; }
+ .mare-msl { stroke:var(--suave); stroke-dasharray:3 4; }
+ #detalhe { margin-top:14px; padding:14px 16px 16px; background:var(--realce);
+            display:grid; grid-template-columns:repeat(auto-fit, minmax(140px, 1fr));
+            gap:12px 16px; }
+ #detalhe[hidden] { display:none; }
+ .det-cab, .det-mot { grid-column:1/-1; }
+ .det-cab { font-size:18px; }
+ .det-linha { font-size:15px; }
+ .det-linha b { display:block; font-size:13px; font-weight:500; color:var(--suave); }
+ .legenda { font-size:13px; color:var(--suave); margin-top:14px; }
+ .legenda-item { display:inline-block; margin:4px 14px 0 0; }
+ .dot { display:inline-block; width:11px; height:11px; margin-right:5px;
+        border-radius:50%; vertical-align:-1px; }
+ summary { cursor:pointer; padding:10px 0; font-weight:600; }
+ .ressalva-mare, .sub-ais, .vazio, .legenda-nota { font-size:14px; color:var(--suave);
+                 margin:4px 0 12px; max-width:70ch; }
+ .chips-filtro { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:8px; }
+ .chip-filtro { font:inherit; font-size:14px; min-height:44px; padding:0 14px;
+                border:1px solid var(--linha); background:none; color:inherit;
+                border-radius:22px; cursor:pointer; }
+ .chip-filtro[aria-pressed=true] { background:var(--tinta); color:var(--fundo);
+                                   border-color:var(--tinta); }
+ .navio { display:flex; gap:12px; padding:14px 0; border-top:1px solid var(--linha); }
+ .navio .farol { margin-top:6px; }
+ .navio-corpo { min-width:0; flex:1; }
+ .navio.destaque { outline:3px solid var(--mag); outline-offset:4px; }
+ .nnome-linha { display:flex; justify-content:space-between; align-items:baseline;
+                gap:12px; }
+ .nnome { font-weight:700; font-size:17px; text-decoration-color:var(--suave);
+          text-decoration-thickness:1px; text-underline-offset:3px; }
+ .nestado { font-size:14px; font-weight:600; white-space:nowrap; }
+ .nmeta { font-size:15px; }
+ .chips { display:flex; flex-wrap:wrap; gap:0 14px; font-size:14px; color:var(--suave); }
+ .nmot { font-size:14px; margin:6px 0 0; padding-left:18px; }
+ .navio summary { font-size:14px; padding:6px 0 0; color:var(--suave); }
+ .mov-subtitulo { font-size:16px; margin:18px 0 8px; }
+ .nota-loa { font-size:14px; color:var(--mag); margin:4px 0 0; }
+ .aviso-apl { background:var(--ambar); color:#0C2536; font-size:14px;
+              padding:12px 16px; }
+ table { border-collapse:collapse; width:100%; font-size:15px; }
+ table.mares { width:auto; }
+ th, td { text-align:left; vertical-align:top; padding:10px 16px 10px 0;
+          border-bottom:1px solid var(--linha); }
+ th { font-size:13px; font-weight:600; color:var(--suave); }
+ td:nth-child(2), td:nth-child(3) { white-space:nowrap; }
+ .badge-fonte { font-size:13px; font-weight:600; color:var(--suave); }
+ .badge-fonte.badge-ph { color:var(--mag); }
+ .fonte-nota { display:block; font-size:13px; color:var(--suave); }
+ section > ul { margin:16px 0 0; padding-left:18px; font-size:14px; max-width:75ch; }
+ @media (max-width:640px) {
+  .regras thead { display:none; }
+  .regras tr { display:grid; grid-template-columns:auto auto 1fr; gap:2px 18px;
+               padding:12px 0; border-bottom:1px solid var(--linha); }
+  .regras td { border:0; padding:0; }
+  .regras td:first-child, .regras td:last-child { grid-column:1/-1; }
+  .regras td:first-child { font-weight:600; }
+  .regras td:nth-child(2)::before { content:'Amber '; color:var(--suave); }
+  .regras td:nth-child(3)::before { content:'Red '; color:var(--suave); }
+ }
+"""
+
+CSS_LANDING = """
+ h1 { font-size:clamp(28px, 7.5vw, 44px); margin-bottom:6px; }
+ .contagens { display:grid; grid-template-columns:repeat(4, 1fr); }
+ .contagens button { font:inherit; font-size:14px; line-height:1.2; text-align:left;
+        border:0; border-radius:0; padding:12px 6px 12px 12px; min-height:88px;
+        cursor:pointer; color:#fff; background:var(--c); }
+ .contagens button[data-e="1"] { color:#0C2536; }
+ .contagens b { display:block; font-size:clamp(32px, 9vw, 54px); line-height:1;
+                letter-spacing:-.02em; }
+ .contagens button[aria-pressed=true] { box-shadow:inset 0 -7px 0 var(--tinta); }
+ .contagens button:focus-visible { outline-offset:-4px; outline-color:#fff; }
+ #filtro { width:100%; margin:16px 0 0; padding:0 14px; height:48px; font:inherit;
+           border:1px solid var(--suave); border-radius:4px; background:var(--fundo);
+           color:var(--tinta); }
+ .eixo { position:sticky; top:0; z-index:2; background:var(--fundo); display:grid;
+         grid-template-columns:repeat(var(--dias, 3), 1fr); font-size:13px; color:var(--suave);
+         padding:12px 0 6px; border-bottom:1px solid var(--linha); }
+ .eixo span { border-left:1px solid var(--suave); padding-left:6px; }
+ section.pais { padding:22px 0 0; }
+ h2 { font-size:15px; margin:0; color:var(--suave); font-weight:600; }
+ .cartao { display:grid; grid-template-columns:14px minmax(0,1fr) auto; gap:8px 10px;
+           align-items:center; padding:12px 0 14px; text-decoration:none;
+           border-bottom:1px solid var(--linha); }
+ a.cartao:hover .cartao-nome { text-decoration:underline; }
+ .cartao-nome { font-weight:700; font-size:18px; }
+ .cartao-estado { font-size:14px; text-align:right; }
+ .cartao-sem-dados { color:var(--suave); }
+ .cartao-estado { grid-column:3; grid-row:1; }
+ .tira { grid-column:1/-1; grid-row:2; height:16px; position:relative; overflow:hidden; }
+ .tira::before { content:''; position:absolute; inset:0 auto 0 0;
+                 width:var(--agora, 0%); background:var(--fundo); opacity:.72; }
+ .tira::after { content:''; position:absolute; top:0; bottom:0; width:3px;
+                left:var(--agora, -9px); background:var(--tinta); }
+ .nenhum { padding:24px 0; }
+ @media (min-width:800px) {
+  .cartao { grid-template-columns:14px 190px minmax(0,1fr) 210px; }
+  .cartao-estado { grid-column:4; }
+  .tira { grid-column:3; grid-row:1; height:22px; }
+  .eixo { margin-left:224px; margin-right:220px; }
+ }
+"""
 
 
 def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
@@ -1628,13 +1825,13 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
     agora_iso = agora_dt.strftime("%Y-%m-%dT%H:00")
     idx_agora = next((i for i, h in enumerate(previsao)
                       if h["tempo"] == agora_iso), None)
-    resumo_estado = ""
+    resumo_estado = resumo_motivo = estado_css = ""
     if idx_agora is not None:
         est_a, mot_a = avaliacoes[idx_agora]
         rot_a = ESTADO_ROTULO[est_a]
-        detalhe_a = mot_a[0] if mot_a else "conditions within thresholds"
-        resumo_estado = f"Now: {rot_a} — {detalhe_a}"
-    resumo_janelas_txt = " · ".join(resumo_janelas(previsao, avaliacoes, agora_dt))
+        resumo_estado, estado_css = rot_a, ESTADO_NOME[est_a]
+        resumo_motivo = "; ".join(mot_a) or "Conditions within thresholds."
+    janelas_txt = resumo_janelas(previsao, avaliacoes, agora_dt)
 
     # --- timeline: um botão por hora ----------------------------------------
     celulas = []
@@ -1665,7 +1862,6 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
         if estado == 1 and mot_txt:
             mot_txt = "Constraints: " + mot_txt
         rotulo = ESTADO_ROTULO[estado]
-        marca_dia = f"<span class='dia'>{dia}</span>" if hh == "00" else ""
         extra_cls = " cel-a" if estado == 1 else ""
         noite_cls = " cel-noite" if hora.get("e_dia") == 0 else ""
         estofa_tipo = estofa_por_indice.get(i)
@@ -1697,7 +1893,7 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
             f"data-nivel=\"{e(nivel_txt)}\" data-vento=\"{e(vento_txt)}\" "
             f"data-corrente=\"{e(corrente_txt)}\" data-vis=\"{e(vis_txt)}\" "
             f"aria-label=\"{e(aria)}\">"
-            f"{marca_dia}{glifo}{marca_estofa}"
+            f"{glifo}{marca_estofa}"
             f"<span class='hh'>{hh}</span></button>")
 
     # --- navios: avaliação partilhada por cartões e marcadores da timeline -
@@ -1742,6 +1938,9 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
         mot_html = (("<ul class='nmot'>" +
                     "".join(f"<li>{e(m)}</li>" for m in itens_mot) +
                     "</ul>") if itens_mot else "")
+        # os GO não precisam de explicação à vista
+        if mot_html and nv["estado_n"] == 0:
+            mot_html = f"<details><summary>Checks</summary>{mot_html}</details>"
         cartoes.append(f"""
         <div class="navio" id="{nv['id']}" data-estado="{estado_chave}">
           <span class="farol" style="background:{cor}" aria-hidden="true"></span>
@@ -1818,14 +2017,21 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
 
     # --- curva de maré + sparklines de vento/mar, alinhadas à timeline -----
     svg_mare = gerar_svg_mare(previsao)
-    legenda_mare = (" · curve: modelled sea level (rel. MSL)" if svg_mare else "")
-    svg_vento = gerar_svg_serie(previsao, "vento_kn", "vento", altura=34,
+    svg_vento = gerar_svg_serie(previsao, "vento_kn", "vento", altura=48,
                                 extra_campo="rajada_kn")
-    svg_ondas = gerar_svg_serie(previsao, "onda_altura", "onda", altura=34)
-    faixa_vento = (f"<div class='faixa-serie'><span class='faixa-rotulo'>"
-                   f"wind kn</span>{svg_vento}</div>" if svg_vento else "")
-    faixa_ondas = (f"<div class='faixa-serie'><span class='faixa-rotulo'>"
-                   f"sea m</span>{svg_ondas}</div>" if svg_ondas else "")
+    svg_ondas = gerar_svg_serie(previsao, "onda_altura", "onda", altura=48)
+    def _amplitude(*campos):
+        vals = [h[c] for h in previsao for c in campos if h.get(c) is not None]
+        return f"{min(vals):g} to {max(vals):g}" if vals else ""
+
+    def _faixa(rotulo, svg):
+        return (f"<div class='faixa'><span class='faixa-rotulo'>{e(rotulo)}"
+                f"</span>{svg}</div>" if svg else "")
+
+    faixa_mare = _faixa("Sea level, metres from mean sea level", svg_mare)
+    faixa_vento = _faixa("Wind and gusts (dashed), "
+                         f"{_amplitude('vento_kn', 'rajada_kn')} kn", svg_vento)
+    faixa_ondas = _faixa(f"Wave height, {_amplitude('onda_altura')} m", svg_ondas)
 
     # --- tabela de próximas marés (PM/BM, nível modelado) -------------------
     linhas_mares = "".join(
@@ -1836,11 +2042,12 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
     seccao_mares = ""
     if linhas_mares:
         seccao_mares = (
+            "<details><summary>High and low water times</summary>"
             "<div class='scroll'><table class='mares'><thead><tr>"
             "<th>When</th><th>HW/LW</th></tr></thead>"
             f"<tbody>{linhas_mares}</tbody></table></div>"
             "<p class='ressalva-mare'>Modelled Open-Meteo sea level, relative "
-            "to MSL — not an official tide table.</p>")
+            "to MSL — not an official tide table.</p></details>")
 
     # --- aviso de fonte APL em falha (painel parcial, nunca enganador) -----
     erros_apl = apl.get("_erros") or []
@@ -1955,11 +2162,15 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
                 f"{' · ' + e(sog_txt) if sog_txt else ''}</div>"
                 f"{chips_html_mov}</div></div>")
 
-    def _bloco_movimento(titulo: str, lista: list[dict]) -> str:
+    def _bloco_movimento(titulo: str, lista: list[dict],
+                         recolhido: bool = False) -> str:
         if not lista:
             return ""
-        return (f"<h3 class='mov-subtitulo'>{e(titulo)} ({len(lista)})</h3>"
-                + "".join(_cartao_movimento(n) for n in lista))
+        corpo = "".join(_cartao_movimento(n) for n in lista)
+        if recolhido:
+            return (f"<details><summary>{e(titulo)} ({len(lista)})</summary>"
+                    f"{corpo}</details>")
+        return f"<h3 class='mov-subtitulo'>{e(titulo)} ({len(lista)})</h3>{corpo}"
 
     if ais is None:
         seccao_movimentos = ("<p class='vazio'>AIS inactive (no AISSTREAM_KEY "
@@ -1983,7 +2194,8 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
                 n_indeterminado += 1
         blocos_mov = (_bloco_movimento("Arriving", grupos_mov["entrada"]) +
                      _bloco_movimento("Departing", grupos_mov["saida"]) +
-                     _bloco_movimento("In port / anchored", grupos_mov["em_porto"]))
+                     _bloco_movimento("In port / anchored", grupos_mov["em_porto"],
+                                      recolhido=True))
         nota_indet = ""
         if n_indeterminado:
             plural = "s" if n_indeterminado != 1 else ""
@@ -2005,11 +2217,26 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
 
     partes_resumo = []
     if resumo_estado:
-        partes_resumo.append(f"<span id='resumo-estado'>{e(resumo_estado)}</span>")
-    if resumo_janelas_txt:
-        partes_resumo.append(e(resumo_janelas_txt))
-    resumo_html = (f"<p id='resumo-agora' class='resumo-agora'>"
-                   f"{' · '.join(partes_resumo)}</p>" if partes_resumo else "")
+        partes_resumo.append(
+            f"<p>Now in {e(porto['nome'])}</p>"
+            f"<p id='resumo-estado' class='estado-grande'>{e(resumo_estado)}</p>"
+            f"<p id='resumo-motivo'>{e(resumo_motivo)}</p>")
+    if janelas_txt:
+        linhas = "".join(f"<span>{e(f)}</span>" for f in janelas_txt)
+        partes_resumo.append(f"<p class='janelas'>{linhas}</p>")
+    resumo_html = (f"<div id='resumo-agora' class='resumo-agora' "
+                   f"data-estado='{estado_css}'><div class='dentro'>"
+                   f"{''.join(partes_resumo)}</div></div>"
+                   if partes_resumo else "")
+
+    # --- cabeçalho dos dias, por cima da timeline ---------------------------
+    grupos_dia: dict[str, int] = {}
+    for h in previsao:
+        grupos_dia[h["tempo"][:10]] = grupos_dia.get(h["tempo"][:10], 0) + 1
+    dias_html = "".join(
+        f"<span style='width:{n * PASSO_HORA}px'>"
+        f"{DIAS_SEMANA_ABREV[datetime.fromisoformat(d).weekday()]} "
+        f"{int(d[8:10])}</span>" for d, n in grupos_dia.items())
 
     # --- secções condicionais: APL só em portos com apl=true; AIS só com
     # ais_bbox no catálogo -------------------------------------------------
@@ -2054,182 +2281,48 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="refresh" content="900">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#DCEBF1" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0D1720" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#0B3350" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0B3350" media="(prefers-color-scheme: dark)">
 <meta name="description" content="Informal port approach windows for {e(porto['nome'])}: Open-Meteo forecast crossed with editable rules — not an operational tool.">
 <meta property="og:title" content="Port Approach Windows · {e(porto['nome'])}">
 <meta property="og:description" content="Green/amber/red approach timeline for {e(porto['nome'])}, tide and wind — informative, not operational.">
 <link rel="icon" href="{FAVICON_HREF}">
 <title>Port Approach Windows · {e(porto['nome'])}</title>
-<style>
- :root {{ --tinta:#1B2A38; --agua:#DCEBF1; --papel:#F7F5EF; --mag:#B0257C;
-         --verde:#1E7A5A; --ambar:#E2B93B; --vermelho:#C0392B; }}
- * {{ box-sizing:border-box; }}
- html {{ scroll-behavior:smooth; }}
- body {{ margin:0; background:var(--agua); color:var(--tinta);
-        font-family:system-ui,-apple-system,sans-serif; line-height:1.4; }}
- header {{ padding:16px 16px 8px; }}
- h1 {{ margin:0; font-size:24px; }}
- .sub {{ font-size:12px; color:#5C6E7C; margin-top:4px; }}
- .aviso {{ background:var(--tinta); color:var(--papel); font-size:12px;
-          padding:8px 16px; }}
- main {{ display:block; max-width:720px; margin:0 auto; }}
- section {{ background:var(--papel); border:2px solid var(--tinta);
-           border-radius:12px; margin:12px; padding:12px; }}
- h2 {{ font-size:16px; margin:0 0 8px; }}
- .resumo-agora {{ margin:0 0 10px; font-size:14px; font-weight:600;
-                 padding:8px 10px; background:var(--agua);
-                 border-radius:8px; border:1px solid var(--tinta); }}
- .scroll {{ overflow-x:auto; padding-bottom:6px; }}
- .timeline {{ display:flex; gap:2px; }}
- button.cel {{ border:none; font:inherit; color:#fff; cursor:pointer;
-              padding:0; -webkit-tap-highlight-color:transparent; }}
- .cel:focus-visible {{ outline:3px solid var(--tinta); outline-offset:2px;
-                       position:relative; z-index:1; }}
- .cel.agora {{ outline:3px solid var(--mag); outline-offset:-1px; }}
- .cel.sel {{ box-shadow:inset 0 0 0 2px var(--tinta); }}
- .cel-a, .cel-a .hh, .cel-a .dia, .cel-a .glifo, .cel-a .marca-estofa {{
-   color:#1B2A38; }}
- .cel-noite {{ filter:saturate(.55) brightness(.88); }}
- .cel-noite::before {{ content:''; position:absolute; top:0; left:0;
-                       right:0; height:3px; background:rgba(0,0,0,.35); }}
- #detalhe {{ margin-top:8px; padding:8px 10px; border:1.5px dashed var(--tinta);
-            border-radius:8px; font-size:13px; line-height:1.5; }}
- #detalhe .det-cab {{ margin-bottom:4px; }}
- #detalhe .det-mot {{ margin-bottom:4px; }}
- #detalhe .det-linha {{ font-size:12px; }}
- .mare, .vento, .onda {{ display:block; }}
- .mare-linha {{ fill:none; stroke:#3B7EA1; stroke-width:2; }}
- .mare-rot {{ font-size:9px; fill:currentColor; }}
- .mare-msl {{ stroke:#5C6E7C; stroke-dasharray:3 3; }}
- .vento-linha {{ fill:none; stroke:#3B7EA1; stroke-width:1.6; }}
- .vento-linha2 {{ fill:none; stroke:#3B7EA1; stroke-width:1.2;
-                  stroke-dasharray:3 2; opacity:.7; }}
- .onda-linha {{ fill:none; stroke:#5C6E7C; stroke-width:1.6; }}
- .faixa-serie {{ display:flex; align-items:center; gap:6px; margin-top:2px; }}
- .faixa-rotulo {{ font-size:10px; color:#5C6E7C; min-width:44px;
-                  flex:0 0 auto; }}
- .marcadores-navios {{ display:flex; gap:2px; margin-bottom:2px; }}
- .nm-slot {{ min-width:24px; height:15px; font-size:10px; text-align:center;
-            line-height:15px; }}
- button.nm-marca {{ border:none; background:none; font:inherit; padding:0;
-                    cursor:pointer; -webkit-tap-highlight-color:transparent; }}
- .nm-marca sup {{ font-size:7px; }}
- table.mares {{ min-width:auto; width:auto; }}
- .ressalva-mare {{ font-size:11px; color:#5C6E7C; margin:4px 0 0; }}
- .navio.destaque {{ outline:3px solid var(--mag); outline-offset:2px;
-                    border-radius:8px; }}
- .aviso-apl {{ background:var(--ambar); color:#1B2A38; font-size:12px;
-              padding:8px 16px; }}
- .chips-filtro {{ display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px; }}
- .chip-filtro {{ font:inherit; font-size:12px; border:1px solid var(--tinta);
-                background:var(--papel); color:var(--tinta); border-radius:999px;
-                padding:4px 10px; cursor:pointer; }}
- .chip-filtro[aria-pressed="true"] {{ background:var(--tinta); color:var(--papel); }}
- .navio.hide {{ display:none; }}
- .cel {{ min-width:24px; height:54px; border-radius:4px; position:relative; }}
- .cel .hh {{ position:absolute; bottom:2px; left:0; right:0;
-            text-align:center; font-size:9px; opacity:.9; }}
- .cel .dia {{ position:absolute; top:2px; left:0; right:0; text-align:center;
-             font-size:9px; font-weight:700; }}
- .cel .glifo {{ position:absolute; top:2px; right:3px; font-size:9px; }}
- .cel .marca-estofa {{ position:absolute; bottom:15px; left:0; right:0;
-                       text-align:center; font-size:7px; font-weight:700;
-                       letter-spacing:.02em; }}
- .legenda {{ font-size:11px; color:#5C6E7C; margin-top:6px; }}
- .legenda-item {{ display:inline-block; margin-right:10px; }}
- .dot {{ display:inline-block; width:9px; height:9px; border-radius:50%;
-        margin:0 3px 0 0; vertical-align:-1px; }}
- .navio {{ display:flex; gap:10px; padding:10px 0;
-          border-bottom:1px solid #D7DFE4; }}
- .navio:last-child {{ border-bottom:none; }}
- .farol {{ flex:0 0 12px; height:12px; border-radius:50%; margin-top:4px; }}
- .navio-corpo {{ min-width:0; flex:1; }}
- .nnome-linha {{ display:flex; flex-wrap:wrap; align-items:baseline; gap:6px; }}
- .nnome {{ font-weight:600; font-size:15px; }}
- a.nnome {{ color:inherit; text-decoration:underline;
-           text-decoration-color:#8FA6B5; text-underline-offset:2px; }}
- a.nnome:hover, a.nnome:focus-visible {{ text-decoration-color:currentColor; }}
- .nestado {{ font-size:11px; font-weight:700; color:#5C6E7C; }}
- .nmeta {{ font-size:12px; color:#5C6E7C; }}
- .chips {{ margin-top:4px; display:flex; flex-wrap:wrap; gap:4px; }}
- .chip {{ font-size:11px; background:var(--agua); border:1px solid #B9C6CF;
-         border-radius:999px; padding:1px 8px; white-space:nowrap; }}
- .nmot {{ font-size:12px; margin:4px 0 0; padding-left:16px; }}
- .nmot li {{ margin-bottom:2px; }}
- table {{ border-collapse:collapse; width:100%; font-size:12px;
-         min-width:480px; }}
- th,td {{ border:1px solid #B9C6CF; padding:5px 6px; text-align:left; }}
- th {{ background:var(--tinta); color:var(--papel); }}
- .badge-fonte {{ display:inline-block; font-size:0.72em; font-weight:600;
-                padding:0.1em 0.45em; border-radius:5px; white-space:nowrap;
-                border:1px solid #B9C6CF; color:#5C6E7C; background:var(--agua); }}
- .badge-fonte.badge-ph {{ color:var(--mag); border-color:var(--mag);
-                          background:rgba(176,37,124,0.12); }}
- .fonte-nota {{ display:block; font-size:0.85em; color:#5C6E7C; margin-top:2px; }}
- ul {{ margin:6px 0 0; padding-left:18px; font-size:12px; }}
- .vazio {{ color:#5C6E7C; font-style:italic; font-size:13px; }}
- .sub-ais {{ font-size:11px; color:#5C6E7C; margin:0 0 6px; }}
- .mov-subtitulo {{ font-size:12px; font-weight:700; color:#5C6E7C;
-                   margin:10px 0 4px; text-transform:uppercase;
-                   letter-spacing:.02em; }}
- .mov-subtitulo:first-child {{ margin-top:0; }}
- .nota-loa {{ font-size:11px; color:var(--mag); margin:4px 0 0; }}
- footer {{ font-size:11px; color:#5C6E7C; padding:0 16px 20px;
-          max-width:720px; margin:0 auto; }}
- @media (prefers-color-scheme: dark) {{
-  :root {{ --tinta:#E6EDF3; --agua:#0D1720; --papel:#15222D; --mag:#E464AE; }}
-  section {{ border-color:#33475A; }}
-  th {{ background:#0D1720; }}
-  th, td {{ border-color:#33475A; }}
-  .navio {{ border-bottom-color:#243442; }}
-  .aviso {{ background:#15222D; color:#E6EDF3;
-           border-bottom:1px solid #33475A; }}
-  .badge-fonte {{ border-color:#33475A; color:#9FB2BE; }}
-  .badge-fonte.badge-ph {{ background:rgba(228,100,174,0.15); }}
-  .fonte-nota {{ color:#9FB2BE; }}
-  .chip {{ border-color:#33475A; }}
- }}
- @media (prefers-reduced-motion: reduce) {{
-  html {{ scroll-behavior:auto; }}
-  * {{ animation-duration:0.01ms !important; animation-iteration-count:1 !important;
-      transition-duration:0.01ms !important; scroll-behavior:auto !important; }}
- }}
-{CSS_ATUALIDADE}</style></head>
+<style>{CSS_BASE}{CSS_PORTO}{CSS_ATUALIDADE}</style></head>
 <body {_attrs_atualidade(regras)} data-offset-s='{utc_offset_s or 0}'>
-<header>
+<header><div class="dentro">
  <div class="sub"><a href="../index.html">← All ports</a></div>
  <h1>{e(nome_pagina)}</h1>
- <div class="sub">Updated at {agora} ({rot_fuso}) · Open-Meteo Marine{' + ' + fonte_escalas if tem_escalas else ''} ·
- editable thresholds</div>
-</header>
+ <div class="sub">Updated at {agora} ({rot_fuso}) · Open-Meteo Marine{' + ' + fonte_escalas if tem_escalas else ''}</div>
+</div></header>
 {HTML_AVISO_ANTIGO}
-<div class="aviso" role="note">⚠ Informal planning aid — NOT an operational tool.
+<div class="aviso" role="note"><div class="dentro">⚠ Informal planning aid — NOT an operational tool.
 It does not replace port authorities, VTS, pilotage, official tide tables or
 local regulations. All thresholds are generic placeholders, not validated for
-any specific port.</div>
+any specific port.</div></div>
 {aviso_apl if tem_escalas else ''}
 
-<main aria-label="Port approach windows panel">
+{resumo_html}
+<main aria-label="Port approach windows panel" style="--passo:{PASSO_HORA}px">
 <section aria-labelledby="tl-titulo">
  <h2 id="tl-titulo">Next {len(celulas)} hours</h2>
- {resumo_html}
- <div class="scroll">
+ <div class="scroll grafico">
+  <div class="dias" aria-hidden="true">{dias_html}</div>
   <div class="marcadores-navios"{'' if por_indice else " aria-hidden='true'"}>{''.join(marcadores)}</div>
   <div class="timeline">{''.join(celulas)}</div>
-  {svg_mare}
+  {faixa_mare}
   {faixa_vento}
   {faixa_ondas}
  </div>
  <div id="detalhe" aria-live="polite" hidden></div>
  <div class="legenda">
-  <div>Tap a cell or use the keyboard to see hourly details.{legenda_mare}</div>
+  <div>Tap a cell or use the keyboard to see hourly details.</div>
   <div>
    <span class="legenda-item"><span class="dot" style="background:{COR[0]}"></span>GO</span>
    <span class="legenda-item"><span class="dot" style="background:{COR[1]}"></span>conditional GO (~)</span>
    <span class="legenda-item"><span class="dot" style="background:{COR[2]}"></span>NO-GO (▲)</span>
    <span class="legenda-item"><span class="dot" style="background:{COR[SEM_DADOS]}"></span>insufficient data (?)</span>
-   <span class="legenda-item">dark strip on top = night</span>
+   <span class="legenda-item">dark hour = night</span>
    <span class="legenda-item">HW/LW = slack water (high/low water)</span>
    <span class="legenda-item">▼ arrival · ▲ departure (vessel marker)</span>
   </div>
@@ -2240,7 +2333,7 @@ any specific port.</div>
 <section aria-labelledby="regras-titulo">
  <h2 id="regras-titulo">Rules in force</h2>
  <div class="scroll">
- <table><thead><tr><th>Rule</th><th>Amber</th><th>Red</th>
+ <table class="regras"><thead><tr><th>Rule</th><th>Amber</th><th>Red</th>
  <th>Source</th></tr></thead>
  <tbody>{linhas_regras}</tbody></table>
  </div>
@@ -2266,6 +2359,29 @@ PAISES = {"PT": "Portugal", "ES": "Spain", "FR": "France", "BE": "Belgium",
           "HR": "Croatia", "RO": "Romania", "BG": "Bulgaria"}
 
 
+def _tira_estados(estados: list[int], antes: int = 0,
+                  total: int | None = None) -> str:
+    """Faixa horizontal com o estado de cada hora prevista (um gradiente CSS
+    de cortes secos; horas iguais seguidas fundem-se num só troço). `antes` e
+    `total` (horas) situam-na no eixo comum da landing: perto da meia-noite os
+    portos começam em dias locais diferentes."""
+    if not estados:
+        return ""
+    n, cortes, ini = len(estados), [], 0
+    total = total or n
+    if antes:
+        cortes.append(f"transparent 0% {antes / total:.2%}")
+    for i in range(1, n + 1):
+        if i == n or estados[i] != estados[ini]:
+            cortes.append(f"{COR[estados[ini]]} {(antes + ini) / total:.2%} "
+                          f"{(antes + i) / total:.2%}")
+            ini = i
+    if antes + n < total:
+        cortes.append(f"transparent {(antes + n) / total:.2%} 100%")
+    return (f"<span class='tira' aria-hidden='true' style='background:"
+            f"linear-gradient(90deg,{','.join(cortes)})'></span>")
+
+
 def gerar_html_landing(resultados, regras) -> str:
     """Landing page (index.html): um cartão por porto, agrupado por país,
     com o estado da hora corrente e a próxima janela verde. `resultados` é
@@ -2279,6 +2395,21 @@ def gerar_html_landing(resultados, regras) -> str:
     for r in resultados:
         por_pais.setdefault(r["porto"]["pais"], []).append(r)
 
+    contagens = {i: 0 for i in range(4)}
+
+    # eixo comum das tiras: do primeiro ao último dia local de qualquer porto
+    com_dados = [(datetime.fromisoformat(r["inicio"]), len(r["estados"]))
+                 for r in resultados if r.get("inicio") and r.get("estados")]
+    dia0, total_h, eixo = None, 0, ""
+    if com_dados:
+        dia0 = min(i for i, _ in com_dados).replace(hour=0)
+        fim = max(i + timedelta(hours=n) for i, n in com_dados)
+        n_dias = -((dia0 - fim) // timedelta(days=1))
+        total_h = n_dias * 24
+        eixo = (f"<div class='eixo' style='--dias:{n_dias}' aria-hidden='true'>"
+                + "".join(f"<span>{DIAS_SEMANA_ABREV[d.weekday()]} {d.day}</span>"
+                          for d in (dia0 + timedelta(days=k)
+                                    for k in range(n_dias))) + "</div>")
     seccoes = []
     for pais in sorted(por_pais, key=lambda p: PAISES.get(p, p)):
         nome_pais = PAISES.get(pais, pais)
@@ -2288,43 +2419,54 @@ def gerar_html_landing(resultados, regras) -> str:
             porto = r["porto"]
             cor = COR.get(r["estado_atual"], "#5C6E7C")
             if r["erro"] is not None:
-                estado_txt = "no data this run"
+                estado_txt = "No data in this update"
             elif r["estado_atual"] == SEM_DADOS:
-                estado_txt = "insufficient data now"
+                estado_txt = "Insufficient data"
                 if r["proxima_verde"]:
-                    estado_txt += f" · next green window: {r['proxima_verde']}"
+                    estado_txt += f", GO from {r['proxima_verde']}"
             elif r["proxima_verde"] == "now":
-                estado_txt = "green window: now"
+                estado_txt = "GO now"
             elif r["proxima_verde"]:
-                estado_txt = f"next green window: {r['proxima_verde']}"
+                estado_txt = f"GO from {r['proxima_verde']}"
             else:
-                estado_txt = "no green window in the forecast"
+                estado_txt = "No GO in forecast"
             filtro = f"{porto['nome']} {nome_pais}".lower()
+            est_num = r["estado_atual"] if r["erro"] is None else SEM_DADOS
+            contagens[est_num] += 1
+            antes = (int((datetime.fromisoformat(r["inicio"]) - dia0)
+                         / timedelta(hours=1)) if r.get("inicio") and dia0 else 0)
             corpo = (
                 f"<span class='farol' style='background:{cor}' "
                 f"aria-hidden='true'></span>"
-                f"<span class='cartao-corpo'><span class='cartao-nome'>"
-                f"{porto['bandeira']} {e(porto['nome'])}</span>"
-                f"<span class='cartao-estado'>{e(estado_txt)}</span>"
-                f"</span>")
+                f"<span class='cartao-nome'>{e(porto['nome'])}</span>"
+                f"{_tira_estados(r.get('estados') or [], antes, total_h)}"
+                f"<span class='cartao-estado'>{e(estado_txt)}</span>")
             if r["erro"] is not None:
                 # sem página gerada nesta corrida — não linkar (evita 404)
                 cartoes.append(
-                    f"<div class='cartao cartao-sem-dados' "
+                    f"<div class='cartao cartao-sem-dados' data-estado='{est_num}' "
                     f"data-filtro=\"{e(filtro)}\">{corpo}</div>")
             else:
                 # estados hora a hora: o browser recalcula o texto ao abrir
                 estados = "".join(str(s) for s in r.get("estados") or [])
                 dados = (f"data-estados='{estados}' data-inicio='{r['inicio']}' "
+                         f"data-antes='{antes}' data-total='{total_h}' "
                          f"data-offset-s='{r.get('offset_s') or 0}' "
                          if estados else "")
                 cartoes.append(
                     f"<a class='cartao' href='ports/{porto['slug']}.html' {dados}"
+                    f"data-estado='{est_num}' "
                     f"data-filtro=\"{e(filtro)}\">{corpo}</a>")
         seccoes.append(
             f"<section class='pais' data-pais=\"{e(nome_pais.lower())}\">"
             f"<h2>{bandeira_pais} {e(nome_pais)}</h2>"
-            f"<div class='grelha'>{''.join(cartoes)}</div></section>")
+            f"{''.join(cartoes)}</section>")
+
+    botoes = "".join(
+        f"<button type='button' data-e='{i}' aria-pressed='false' "
+        f"style='--c:{COR[i]}'><b>{contagens[i]}</b>{rot}</button>"
+        for i, rot in ((0, "GO now"), (1, "Conditional"), (2, "NO-GO"),
+                       (SEM_DADOS, "No data")))
 
     return f"""<!DOCTYPE html>
 <html lang="en"><head>
@@ -2332,70 +2474,35 @@ def gerar_html_landing(resultados, regras) -> str:
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="refresh" content="900">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#DCEBF1" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0D1720" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#0B3350" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0B3350" media="(prefers-color-scheme: dark)">
 <meta name="description" content="Informal port approach windows for major European ports: Open-Meteo forecast crossed with editable rules — not an operational tool.">
 <meta property="og:title" content="Port Approach Windows — Europe">
 <meta property="og:description" content="Green/amber/red approach windows for major European ports — informative, not operational.">
 <link rel="icon" href="{FAVICON_HREF}">
 <title>Port Approach Windows — Europe</title>
-<style>
- :root {{ --tinta:#1B2A38; --agua:#DCEBF1; --papel:#F7F5EF; --mag:#B0257C;
-         --verde:#1E7A5A; --ambar:#E2B93B; --vermelho:#C0392B; }}
- * {{ box-sizing:border-box; }}
- body {{ margin:0; background:var(--agua); color:var(--tinta);
-        font-family:system-ui,-apple-system,sans-serif; line-height:1.4; }}
- header {{ padding:16px 16px 8px; max-width:720px; margin:0 auto; }}
- h1 {{ margin:0; font-size:24px; }}
- .sub {{ font-size:12px; color:#5C6E7C; margin-top:4px; }}
- .aviso {{ background:var(--tinta); color:var(--papel); font-size:12px;
-          padding:8px 16px; }}
- main {{ max-width:720px; margin:0 auto; padding:0 12px 12px; }}
- #filtro {{ width:100%; margin:12px 0 4px; padding:10px 12px; font:inherit;
-           border:2px solid var(--tinta); border-radius:10px;
-           background:var(--papel); color:var(--tinta); }}
- section.pais {{ background:var(--papel); border:2px solid var(--tinta);
-                border-radius:12px; margin:12px 0; padding:12px; }}
- h2 {{ font-size:16px; margin:0 0 8px; }}
- .grelha {{ display:grid; grid-template-columns:repeat(auto-fill,
-            minmax(210px, 1fr)); gap:8px; }}
- .cartao {{ display:flex; gap:8px; align-items:flex-start; padding:8px;
-           border:1px solid #B9C6CF; border-radius:8px; color:inherit;
-           text-decoration:none; }}
- .cartao:hover, .cartao:focus-visible {{ border-color:var(--tinta); }}
- .cartao.hide {{ display:none; }}
- .cartao-sem-dados {{ opacity:.65; }}
- .farol {{ flex:0 0 12px; height:12px; border-radius:50%; margin-top:4px; }}
- .cartao-corpo {{ display:flex; flex-direction:column; min-width:0; }}
- .cartao-nome {{ font-weight:600; font-size:14px; }}
- .cartao-estado {{ font-size:11px; color:#5C6E7C; }}
- footer {{ font-size:11px; color:#5C6E7C; padding:0 16px 20px;
-          max-width:720px; margin:0 auto; }}
- @media (prefers-color-scheme: dark) {{
-  :root {{ --tinta:#E6EDF3; --agua:#0D1720; --papel:#15222D; --mag:#E464AE; }}
-  section.pais {{ border-color:#33475A; }}
-  .cartao {{ border-color:#33475A; }}
-  .aviso {{ background:#15222D; color:#E6EDF3;
-           border-bottom:1px solid #33475A; }}
- }}
-{CSS_ATUALIDADE}</style></head>
+<style>{CSS_BASE}{CSS_LANDING}{CSS_ATUALIDADE}</style></head>
 <body {_attrs_atualidade(regras)}>
-<header>
+<header><div class="dentro">
  <h1>Port Approach Windows — Europe</h1>
- <div class="sub">Updated at {agora_utc} UTC · Open-Meteo Marine ·
- editable thresholds</div>
-</header>
+ <div class="sub">Updated at {agora_utc} UTC</div>
+</div></header>
 {HTML_AVISO_ANTIGO}
-<div class="aviso" role="note">⚠ Informal planning aid — NOT an operational tool.
+<div class="aviso" role="note"><div class="dentro">⚠ Informal planning aid — NOT an operational tool.
 It does not replace port authorities, VTS, pilotage, official tide tables or
 local regulations. All thresholds are generic placeholders, not validated for
-any specific port.</div>
+any specific port.</div></div>
+<div class="contagens" role="group" aria-label="Show ports by status">{botoes}</div>
 <main>
-<input id="filtro" type="search" placeholder="Filter ports…"
- aria-label="Filter ports">
+<input id="filtro" type="search" placeholder="Find a port or country"
+ aria-label="Find a port or country">
+{eixo}
 {''.join(seccoes)}
+<p id="nenhum" class="nenhum" hidden>No ports match. Clear the search or tap the
+selected status again.</p>
 </main>
-<footer>Each port links to its detailed 72-hour panel (local port time).
+<footer>Strips show each port's hourly status in its own local time; the marker
+is now. Each port links to its detailed 72-hour panel (local port time).
 Sea level: Open-Meteo model (not an official tide table).
 Personal project, open source.</footer>
 {JS_ATUALIDADE}
@@ -2418,32 +2525,57 @@ Personal project, open source.</footer>
         var janela = '';
         if (prox !== -1) {{
           var d = new Date(ini + prox * 3600000);
-          janela = 'next green window: ' + DIAS[d.getUTCDay()] + ' ' +
+          janela = 'GO from ' + DIAS[d.getUTCDay()] + ' ' +
                    String(d.getUTCHours()).padStart(2, '0') + ':00';
         }}
-        var txt = est === 0 ? 'green window: now'
-          : est === 3 ? 'insufficient data now' + (janela && ' · ' + janela)
-          : janela || 'no green window in the forecast';
+        var txt = est === 0 ? 'GO now'
+          : est === 3 ? 'Insufficient data' + (janela && ', ' + janela)
+          : janela || 'No GO in forecast';
+        c.dataset.estado = est;
+        c.querySelector('.tira').style.setProperty('--agora',
+          Math.min(100, Math.max(0, (i + Number(c.dataset.antes)) /
+                                    Number(c.dataset.total) * 100)) + '%');
         c.querySelector('.cartao-estado').textContent = txt;
         c.querySelector('.farol').style.background = CORES[est];
       }});
+    botoes.forEach(function (b) {{
+      b.querySelector('b').textContent = document.querySelectorAll(
+        '.cartao[data-estado="' + b.dataset.e + '"]').length;
+    }});
+    filtrar();
   }}
-  atualizar();
-  setInterval(atualizar, 60000);
-
+  var botoes = Array.prototype.slice.call(
+    document.querySelectorAll('.contagens button'));
+  var escolhido = null;
   var campo = document.getElementById('filtro');
   var cartoes = Array.prototype.slice.call(document.querySelectorAll('.cartao'));
   var paises = Array.prototype.slice.call(document.querySelectorAll('section.pais'));
-  campo.addEventListener('input', function () {{
+  function filtrar() {{
     var q = campo.value.trim().toLowerCase();
     cartoes.forEach(function (c) {{
-      c.classList.toggle('hide', q !== '' && c.dataset.filtro.indexOf(q) === -1);
+      c.classList.toggle('hide',
+        (q !== '' && c.dataset.filtro.indexOf(q) === -1) ||
+        (escolhido !== null && c.dataset.estado !== escolhido));
     }});
     paises.forEach(function (s) {{
       var visiveis = s.querySelectorAll('.cartao:not(.hide)').length;
       s.style.display = visiveis ? '' : 'none';
     }});
+    document.getElementById('nenhum').hidden =
+      document.querySelectorAll('.cartao:not(.hide)').length > 0;
+  }}
+  campo.addEventListener('input', filtrar);
+  botoes.forEach(function (b) {{
+    b.addEventListener('click', function () {{
+      escolhido = escolhido === b.dataset.e ? null : b.dataset.e;
+      botoes.forEach(function (x) {{
+        x.setAttribute('aria-pressed', String(x.dataset.e === escolhido));
+      }});
+      filtrar();
+    }});
   }});
+  atualizar();
+  setInterval(atualizar, 60000);
 }})();
 </script>
 </body></html>"""
