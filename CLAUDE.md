@@ -20,9 +20,8 @@ uma página de detalhe por porto (`ports/<slug>.html`). Fontes:
 3. **`regras.toml`** — motor de regras com limiares editáveis que classifica
    cada hora como **verde / âmbar / vermelho** (ou "sem dados") e avalia UKC por navio
 4. **APL** (portodelisboa.pt) — chegadas (ETA), navios em porto, partidas
-   (ETD) — **só para Lisboa** (`apl = true` no catálogo); os outros portos
-   não têm fonte equivalente de escalas (não existe API pública equivalente
-   à da APL para outros portos europeus — ver Roadmap #7)
+   (ETD) — **só para Lisboa** (`apl = true` no catálogo). Helsínquia tem
+   escalas via Digitraffic; os restantes portos não têm fonte (Roadmap #7)
 5. **aisstream.io** (AIS em direto) — desde 2026-07-19
    (`docs/2026-07-19-movimentos-ais-todos-portos-design.md`), uma ÚNICA
    ligação global (`recolher_ais_global`) cobre TODOS os portos do
@@ -33,6 +32,8 @@ uma página de detalhe por porto (`ports/<slug>.html`). Fontes:
    "entradas e saídas em todos os portos" que as fontes gratuitas do
    projeto permitem: um snapshot de movimentos em direto, não um horário
    agendado. Lisboa mantém, por cima, o ETA/ETD autoritativo da APL.
+6. **Digitraffic** (Finlândia, sem chave) — escalas de Helsínquia e AIS de
+   Helsínquia e Talin
 
 Publicação: GitHub Actions corre o script de 30 em 30 min (na prática
 ~4 h: o GitHub atrasa/salta agendamentos) e após cada push a main, e publica em
@@ -49,8 +50,7 @@ telemóvel.
   genéricos e não validados por porto.
 - Não é um clone do MarineTraffic. O valor está no **cruzamento** de fontes e
   nas **regras codificadas**, não no tracking.
-- AIS em direto (secção "Live movements (AIS-derived)", e "Live AIS
-  snapshot" em Lisboa) é um snapshot informativo de ~75 s via aisstream.io,
+- AIS em direto (secção "Live movements (AIS-derived)") é um snapshot informativo de ~75 s via aisstream.io,
   não tracking contínuo — a direção (entrada/saída) é inferida de um rumo
   INSTANTÂNEO, não de trajetória; degrada em silêncio sem a chave
   `AISSTREAM_KEY` (ver "Fontes de dados" e Roadmap item 3).
@@ -70,7 +70,8 @@ janelas-barra/
 │   ├── analise_manobrabilidade_lisboa_v2.md
 │   ├── 2026-07-19-expansao-europa-design.md
 │   ├── 2026-07-19-expansao-europa-plan.md
-│   └── 2026-07-19-movimentos-ais-todos-portos-design.md
+│   ├── 2026-07-19-movimentos-ais-todos-portos-design.md
+│   └── 2026-12-22-critica-e-plano-melhorias.md
 ├── .github/workflows/atualizar.yml
 ├── README.md                 # setup para humanos
 └── CLAUDE.md                 # este ficheiro
@@ -215,6 +216,14 @@ barra em texto ou código — se falta um dado, marcar `PLACEHOLDER`.
   placeholders; estados (`COR`) verde `#1B7F53` / âmbar `#F2B632` / vermelho
   `#C7362B` / sem dados `#5C6E7C`. A cor cheia é reservada ao estado; sem
   caixas à volta das secções. `PASSO_HORA` alinha células e curvas.
+  Landing: uma linha por porto, problemas primeiro, faixa das próximas
+  `HORAS_TIRA` h a partir de agora. `texto_cartao`/`_tira_estados` têm uma
+  cópia em JS na landing — manter a par. `frases_janela` NÃO tem cópia: é
+  calculada para cada hora e guardada em `data-janela`.
+- Motivos sempre com unidade e limite ("0.5 NM (limit 1 NM)"), os mais graves
+  primeiro (`_avaliar_regras`). Cada `[[regra]]` tem um `curto` para a landing.
+- Mensagens das páginas são para quem lê, não para quem mantém: erros
+  técnicos, chaves e nomes de variáveis só no log.
 - Falhas de rede degradam com aviso, nunca com crash silencioso: painel
   parcial é aceitável, painel enganador não é.
 
@@ -232,7 +241,7 @@ python teste_offline.py                # teste offline (obrigatório antes de co
 
 Teste offline (sem rede): `python teste_offline.py` — fixtures sintéticas
 para `avaliar_hora` (incl. sectores que cruzam o Norte), `avaliar_ukc`,
-`extrair_navios`, `filtrar_em_porto`, `gerar_svg_mare`, `gerar_html`, o
+`extrair_navios`, `filtrar_em_porto`, `gerar_svg_mare`, `gerar_html_porto`, o
 parser de frames WebSocket (`_ws_parse_frame`), a agregação AIS por MMSI
 (`_agregar_ais`), a distância haversine, o teste ponto-em-caixa
 (`_bbox_contem`), a marcação inicial (`_bearing_graus`), a derivação de
@@ -299,7 +308,7 @@ publicar.
       do CI como aproximação da hora local de cada porto (desvio máximo
       ~2-3 h nos extremos da Europa)~~ — resolvido 2026-12-21: `hora_porto`
       aplica o `utc_offset_seconds` do Open-Meteo na landing, nas páginas de
-      porto ("Now", "Updated at", hora do snapshot AIS) e no JS
+      porto ("Now", "Updated at", hora dos movimentos AIS) e no JS
       (`data-offset-s`; antes usava o fuso do browser).
 - [x] Páginas antigas a mostrar GO (2026-12-21): o GitHub desativa workflows
       agendados após 60 dias sem commits; aconteceu a 2026-09-18 e o site
@@ -313,7 +322,13 @@ publicar.
       puder ser avaliada e nenhuma disparar; âmbar/vermelho prevalecem
       (`_pior`/`_GRAVIDADE` — nunca combinar estados com `max()`).
 - [x] Cartões da landing recalculados no browser a partir de
-      `data-estados` (mesma lógica de `resumo_landing` — manter a par).
+      `data-estados`/`data-causas` (mesma lógica de `texto_cartao`).
+- [x] Crítica e melhorias (2026-12-22, ver
+      `docs/2026-12-22-critica-e-plano-melhorias.md`): seta da corrente estava
+      invertida (o Open-Meteo dá "para onde", não "de onde"); PM/BM só com
+      oscilação ≥ `[estofa] amplitude_min_m`; o fim da previsão já não é
+      apresentado como o fim do GO; secção "Live AIS snapshot" fundida com
+      "Live movements".
 - [x] Overrides por porto (2026-12-21): `[porto.regras.<id>]` em
       `portos.toml`, aplicadas por `regras_do_porto`. Só Lisboa usa (setor
       W/SW do swell; nos outros a regra não tem setor). FALTAM os valores
@@ -361,7 +376,7 @@ publicar.
       `cog_tolerancia_graus`, `raio_movimento_mn`) continuam PLACEHOLDER
       globais, por validar com piloto.
 - [ ] O AIS (recolha global e a secção "Live movements") depende da variável
-      `AISSTREAM_KEY`; sem ela, degrada para "AIS inactive" em todos os
+      `AISSTREAM_KEY`; sem ela, degrada para "not available" em todos os
       portos (testado offline com fixtures). O CI já está ligado ao secret
       `secrets.AISSTREAM_KEY` (ver workflow). A camada de TRANSPORTE já foi
       validada contra o endpoint real `wss://stream.aisstream.io/v0/stream`
@@ -414,8 +429,8 @@ publicar.
 5. Alertas (e-mail/Telegram) quando um navio da lista de Lisboa cai em
    janela vermelha.
 6. Regras por classe de navio (LOA/calado/tipo) em vez de globais.
-7. Fontes de escalas (ETA/ETD) AGENDADAS para outros portos: continua sem
-   solução (não existe API pública equivalente à da APL) — ver
+7. Fontes de escalas (ETA/ETD) AGENDADAS para outros portos: só Helsínquia
+   (Digitraffic) além de Lisboa; para os restantes não se conhece — ver
    `docs/2026-07-19-movimentos-ais-todos-portos-design.md` para a decisão
    tomada em alternativa (movimentos em direto via AIS, item concluído
    abaixo). Se um porto arranjar uma fonte de ETA/ETD equivalente à da APL

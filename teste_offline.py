@@ -137,9 +137,9 @@ def teste_estofa_ao_minuto():
         return jb.avaliar_navio(
             {"momento": datetime(2026, 7, 18, h, m), "calado": 5.0, "tipo": ""},
             prev, avals, REGRAS, estofas, profundidade_zh=15.0)[2]
-    assert "within 30 min" in nota(1, 30)
-    assert "within 40 min" in nota(2, 40)
-    assert "outside" in nota(2, 50)
+    assert "30 min from modelled" in nota(1, 30)
+    assert "40 min from modelled" in nota(2, 40)
+    assert nota(2, 50) is None
 
 
 def teste_ukc_por_avaliar_nunca_e_go():
@@ -217,21 +217,13 @@ def teste_timeline_e_curvas_alinhadas():
 
 
 def teste_tira_estados():
-    assert jb._tira_estados([]) == ""
-    t = jb._tira_estados([0, 0, 2, 2])
+    h = jb.HORAS_TIRA
+    t = jb._tira_estados([2] * 5 + [0] * (h // 2) + [2] * h, 5)
     assert f"{jb.COR[0]} 0.00% 50.00%,{jb.COR[2]} 50.00% 100.00%" in t
-    # deslocada no eixo comum: 24 h vazias antes de 24 h verdes
-    t = jb._tira_estados([0] * 24, 24, 48)
-    assert f"transparent 0% 50.00%,{jb.COR[0]} 50.00% 100.00%" in t
-    base = {"erro": None, "estado_atual": 0, "proxima_verde": "now",
-            "utc_offset_s": 0, "estados": [0] * 24}
-    out = jb.gerar_html_landing(
-        [dict(base, porto=PORTO_TESTE, inicio="2026-12-21T00:00"),
-         dict(base, porto=dict(PORTO_TESTE, slug="b"),
-              inicio="2026-12-22T00:00")], REGRAS)
-    assert "--dias:2" in out and "Mon 21" in out and "Tue 22" in out
-    assert "data-antes='0' data-total='48'" in out
-    assert "data-antes='24' data-total='48'" in out
+    # a previsão acaba antes do fim da faixa: o resto fica vazio, não verde
+    t = jb._tira_estados([0] * (h // 2), 0)
+    assert t.endswith("transparent 50.00% 100%)")
+    assert jb._tira_estados([0] * 3, 9).endswith("transparent 0.00% 100%)")
 
 
 def teste_hora_porto():
@@ -240,14 +232,42 @@ def teste_hora_porto():
     assert jb.hora_porto(None, utc) == datetime(2026, 7, 18, 22, 30)
 
 
-def teste_resumo_landing():
-    prev = [{"tempo": f"2026-07-18T{i:02d}:00"} for i in range(6)]
-    avals = [(s, []) for s in (0, 0, 2, 0, jb.SEM_DADOS, 1)]
-    def em(h):
-        return jb.resumo_landing(prev, avals, datetime(2026, 7, 18, h, 20))
-    assert em(1) == (0, "now")
-    assert em(2) == (2, "Sat 03:00")
-    assert em(4) == (jb.SEM_DADOS, None)
+def teste_texto_cartao():
+    inicio = datetime(2026, 7, 18)       # sábado
+    estados = [0, 0, 2, 0, jb.SEM_DADOS, 1]
+    causas = [None, None, 0, None, None, 1]
+
+    def em(i, est=estados, cau=causas):
+        return jb.texto_cartao(est, cau, i, inicio, ["wind", "waves"])
+    assert em(1) == (0, "GO", "until Sat 02:00")
+    assert em(2) == (2, "NO-GO: wind", "GO from Sat 03:00")
+    assert em(4) == (jb.SEM_DADOS, "No data", "No GO in the forecast")
+    assert em(5) == (1, "Conditional: waves", "No GO in the forecast")
+    assert em(0, [0] * 3, [None] * 3)[2] == "to the end of the forecast"
+    # fora da previsão nunca é GO
+    assert em(6)[0] == jb.SEM_DADOS and em(-1)[0] == jb.SEM_DADOS
+
+
+def teste_motivos_com_unidades():
+    regras = {"regra": [
+        {"parametro": "vento_kn", "descricao": "Wind", "ambar": 20, "vermelho": 30},
+        {"parametro": "visibilidade_m", "descricao": "Visibility",
+         "sentido": "abaixo", "ambar": 3704.0, "vermelho": 1852.0}]}
+    hora = {"vento_kn": 22.0, "visibilidade_m": 926.0}
+    estado, motivos = jb.avaliar_hora(hora, regras)
+    # o mais grave primeiro, com unidades e limite
+    assert estado == 2 and motivos == ["Visibility: 0.5 NM (limit 1 NM)",
+                                       "Wind: 22 kn (limit 20 kn)"], motivos
+    assert jb.causa_dominante(hora, regras) == 1
+    assert jb.causa_dominante(dict(hora, vento_kn=1, visibilidade_m=9e4),
+                              regras) is None
+
+
+def teste_seta_da_corrente():
+    # Open-Meteo: 90° = corrente a seguir PARA leste (ao contrário do vento)
+    prev = [dict(h, corrente_kn=1.0, corrente_dir=90.0) for h in previsao_fixa()]
+    out = jb.gerar_html_porto(PORTO_TESTE, prev, [(0, [])] * 12, [], {}, REGRAS)
+    assert "1 kn towards E→" in out
 
 
 def teste_offsets_do_lote():
@@ -269,13 +289,14 @@ def teste_html_atualidade_e_fuso():
     out = jb.gerar_html_porto(PORTO_TESTE, prev, avals, [], {}, regras,
                               utc_offset_s=3600)
     assert "data-offset-s='3600'" in out and "(local port time)" in out
-    assert "insufficient data" in out and "data-estado='none'" in out
+    assert "Insufficient data" in out and "data-estado='none'" in out
     # a verificação de atualidade tem de correr antes do JS do painel
     assert out.index("verificar();") < out.index("mostrar(atual)")
     landing = jb.gerar_html_landing(
-        [{"porto": PORTO_TESTE, "estado_atual": jb.SEM_DADOS,
-          "proxima_verde": None, "erro": None}], regras)
-    assert "Insufficient data" in landing
+        [{"porto": PORTO_TESTE, "erro": None, "estados": [jb.SEM_DADOS],
+          "causas": [None], "inicio": "2026-07-18T00:00"}], regras,
+        instante=datetime(2026, 7, 18, 0, 30, tzinfo=timezone.utc))
+    assert "No GO in the forecast" in landing
     for pagina in (out, landing):
         assert "data-idade-max-h='7'" in pagina and "data-gerado='" in pagina
         assert 'id="aviso-antigo"' in pagina
@@ -354,6 +375,14 @@ def teste_detetar_estofas():
     assert ("PM", "02") in tipos_horas
     assert ("BM", "06") in tipos_horas
     assert ("PM", "10") in tipos_horas
+    # abaixo da oscilação mínima não é maré (Báltico, Mediterrâneo)
+    com_min = {"estofa": {"amplitude_min_m": 3.0}}
+    assert jb.detetar_estofas(prev, com_min) == []
+    tremor = [dict(h, nivel_mar=h["nivel_mar"] + (0.05 if i % 2 else 0))
+              for i, h in enumerate(prev)]
+    com_min["estofa"]["amplitude_min_m"] = 0.3
+    assert [es["tipo"] for es in jb.detetar_estofas(tremor, com_min)] == [
+        "PM", "BM", "PM"]
 
 
 def teste_extrair_navios():
@@ -441,25 +470,24 @@ def teste_html_em_porto():
     assert "marinetraffic.com" in out          # nome do navio é link
 
 
-def teste_resumo_janelas():
-    # 12h sintéticas independentes de previsao_fixa: 0-2 ambar, 3-8 verde
-    # (6h contínuas, >= JANELA_MIN_HORAS), 9 vermelho, 10-11 verde (só 2h).
+def teste_frases_janela():
+    # 0-2 âmbar, 3-8 verde (6 h), 9 vermelho, 10-11 verde (só 2 h)
     prev = [{"tempo": f"2026-07-18T{i:02d}:00"} for i in range(12)]
     estados = [1, 1, 1, 0, 0, 0, 0, 0, 0, 2, 0, 0]
-    avals = [(s, []) for s in estados]
-    frases = jb.resumo_janelas(prev, avals, agora=datetime(2026, 7, 18, 0, 0))
-    assert any("03:00" in f and "6 h" in f and "GO window" in f for f in frases), frases
-    assert any("NO-GO" in f and "09:00" in f for f in frases), frases
-    # a partir da hora 9 (vermelho), a janela de 2h remanescente é curta
-    # demais para ser anunciada
-    frases2 = jb.resumo_janelas(prev, avals, agora=datetime(2026, 7, 18, 9, 0))
-    assert not any("GO window" in f for f in frases2), frases2
-    # janela que atravessa a meia-noite: o fim leva o dia
-    prev3 = [{"tempo": f"2026-07-{18 + i // 24}T{i % 24:02d}:00"}
-             for i in range(48)]
-    frases3 = jb.resumo_janelas(prev3, [(0, [])] * 48,
-                                agora=datetime(2026, 7, 18, 10, 0))
-    assert "Sat 10:00–Sun 23:00 (38 h)" in frases3[0], frases3
+
+    def em(i, est=estados):
+        return jb.frases_janela(prev, est, i)
+    assert em(0) == ["Next GO window: Sat 03:00 to Sat 09:00 (6 h).",
+                     "Next NO-GO: Sat 09:00."]
+    assert em(4) == ["GO until Sat 09:00, then NO-GO."]
+    # a janela de 2 h que resta é curta demais para ser anunciada
+    assert em(9) == ["No GO window of 3 h or more before the forecast ends, "
+                     "Sat 12:00."]
+    # o fim da previsão não é apresentado como o fim do GO
+    assert em(0, [0] * 12) == ["GO until the forecast ends, Sat 12:00."]
+    assert "until at least Sat 12:00" in em(0, [1] * 3 + [0] * 9)[0]
+    assert em(0, [0, 1, 0, 2] + [0] * 8) == [
+        "GO until Sat 01:00, then conditional GO.", "Next NO-GO: Sat 03:00."]
 
 
 def teste_avaliar_navio():
@@ -504,7 +532,7 @@ def teste_html_aviso_apl():
     apl = {"_erros": ["chegadas: timeout"]}
     out = jb.gerar_html_porto(PORTO_TESTE, prev, avals, [], apl, REGRAS)
     assert "APL data unavailable" in out
-    assert "chegadas: timeout" in out
+    assert "timeout" not in out            # motivo técnico só no log
     out_ok = jb.gerar_html_porto(PORTO_TESTE, prev, avals, [], {}, REGRAS)
     assert "APL data unavailable" not in out_ok
 
@@ -732,16 +760,17 @@ def teste_agregar_ais_nav_status():
 
 
 def teste_html_ais_ativo():
+    REGRAS = dict(globals()["REGRAS"], ais=REGRAS_AIS_TESTE["ais"])
     prev = previsao_fixa()
     avals = [jb.avaliar_hora(h, REGRAS) for h in prev]
     ais = {"erro": None, "quando": datetime(2026, 7, 18, 12, 0), "segundos": 60,
            "navios": [{"mmsi": 111, "nome": "ALFA", "sog": 12.3, "cog": 45.0,
                       "imo": "9638147", "destino": "LISBOA",
                       "loa": 200, "boca": 30, "calado": 8.2,
-                      "distancia_mn": 3.4}]}
+                      "lat": 38.5, "lon": -9.45, "distancia_mn": 3.4}]}
     out = jb.gerar_html_porto(PORTO_TESTE, prev, avals, [], {}, REGRAS, ais=ais)
-    assert 'id="ais-titulo"' in out and "Live AIS snapshot" in out
-    assert "ALFA" in out and "3.4 NM off the entrance" in out
+    assert "ALFA" in out and "3.4 NM off the port" in out
+    assert "Live AIS snapshot" not in out     # fundida com os movimentos
     assert "SOG 12.3 kn" in out
     assert "LOA >" not in out  # limiar não definido nesta REGRAS de teste
     reg_com_dim = dict(REGRAS, dimensoes={"loa_atracacao_estofa": 150.0})
@@ -754,7 +783,8 @@ def teste_html_ais_inativo():
     prev = previsao_fixa()
     avals = [jb.avaliar_hora(h, REGRAS) for h in prev]
     out = jb.gerar_html_porto(PORTO_TESTE, prev, avals, [], {}, REGRAS, ais=None)
-    assert "AIS inactive" in out and "AISSTREAM_KEY" in out
+    assert "Live vessel positions are not available" in out
+    assert "AISSTREAM_KEY" not in out         # é assunto de quem mantém o site
     out_erro = jb.gerar_html_porto(PORTO_TESTE, prev, avals, [], {}, REGRAS,
                                    ais={"erro": "timeout", "navios": [],
                                         "quando": datetime.now(), "segundos": 60})
@@ -815,7 +845,7 @@ def teste_html_movimentos_ais():
     # sem chave/coleta (ais=None): degrada com a nota de inativo, sem crash
     out_inativo = jb.gerar_html_porto(porto_rotterdam, prev, avals, [], {},
                                       REGRAS_AIS_TESTE, ais=None)
-    assert "AIS inactive" in out_inativo and "AISSTREAM_KEY" in out_inativo
+    assert "Live vessel positions are not available" in out_inativo
     assert "NOT an operational tool" in out_inativo
 
 
@@ -893,31 +923,55 @@ def teste_carregar_portos_bbox_derivada():
 
 
 def teste_html_landing():
+    def porto(slug, nome, pais):
+        return {"slug": slug, "nome": nome, "pais": pais, "bandeira": "🏳"}
+    base = {"erro": None, "inicio": "2026-07-18T00:00", "offset_s": 0}
     resultados = [
-        {"porto": {"slug": "lisboa", "nome": "Lisbon", "pais": "PT",
-                   "bandeira": "🇵🇹", "latitude": 38.62, "longitude": -9.38},
-         "estado_atual": 0, "proxima_verde": "now", "erro": None},
-        {"porto": {"slug": "rotterdam", "nome": "Rotterdam", "pais": "NL",
-                   "bandeira": "🇳🇱", "latitude": 51.98, "longitude": 4.05},
-         "estado_atual": None, "proxima_verde": None,
+        dict(base, porto=porto("lisboa", "Lisbon", "PT"),
+             estados=[0] * 24, causas=[None] * 24),
+        {"porto": porto("rotterdam", "Rotterdam", "NL"),
          "erro": "timeout Open-Meteo"},
-        {"porto": {"slug": "hamburg", "nome": "Hamburg", "pais": "DE",
-                   "bandeira": "🇩🇪", "latitude": 53.98, "longitude": 8.65},
-         "estado_atual": 1, "proxima_verde": "Sat 14:00", "erro": None},
+        dict(base, porto=porto("hamburg", "Hamburg", "DE"),
+             estados=[2] * 14 + [0] * 10, causas=[1] * 14 + [None] * 10),
+        # duas horas à frente: já passou a hora má
+        dict(base, porto=porto("limassol", "Limassol", "CY"), offset_s=7200,
+             estados=[1, 1] + [0] * 22, causas=[0, 0] + [None] * 22),
     ]
-    out = jb.gerar_html_landing(resultados, REGRAS)
+    out = jb.gerar_html_landing(
+        resultados, REGRAS,
+        instante=datetime(2026, 7, 18, 0, 10, tzinfo=timezone.utc))
     assert "Port Approach Windows — Europe" in out
     assert "href='ports/lisboa.html'" in out and "Portugal" in out
-    assert "GO now" in out
-    assert "No data in this update" in out and "Netherlands" in out
-    assert "GO from Sat 14:00" in out and "Germany" in out
+    assert "to the end of the forecast" in out
+    nome = REGRAS["regra"][1]["descricao"]
+    assert f"NO-GO: {nome}" in out and "GO from Sat 14:00" in out
+    assert "<b>2</b>GO now" in out and "<b>1</b>NO-GO" in out
+    assert "<b>0</b>Conditional" in out and "<b>1</b>No data" in out
     # porto com erro nesta corrida: sem página gerada, não pode ligar (404)
     assert "href='ports/rotterdam.html'" not in out
-    assert "cartao-sem-dados" in out
+    assert "Not in this update" in out and "timeout" not in out
     assert "NOT an operational tool" in out            # banner obrigatório
     assert 'id="filtro"' in out                        # filtro client-side
-    # países ordenados por nome EN: Germany < Netherlands < Portugal
-    assert out.index("Germany") < out.index("Netherlands") < out.index("Portugal")
+    # o que exige atenção primeiro; depois por nome
+    ordem = [out.index(f"data-slug='{x}'")
+             for x in ("hamburg", "rotterdam", "limassol", "lisboa")]
+    assert ordem == sorted(ordem), ordem
+
+
+def teste_html_navios_agrupados():
+    prev = previsao_fixa()                 # 18/07/2026, 00h-11h
+    avals = [jb.avaliar_hora(h, REGRAS) for h in prev]
+
+    def navio(nome, quando):
+        return {"nome": nome, "sentido": "entrada", "momento": quando,
+                "calado": 8.0, "tipo": "Porta-Contentores", "zona": "",
+                "imo": None}
+    navios = [navio("ANTIGO", datetime(2020, 1, 1)),
+              navio("TARDIO", datetime(2099, 1, 1)), navio("SEMDATA", None)]
+    out = jb.gerar_html_porto(PORTO_TESTE, prev, avals, navios, {}, REGRAS)
+    assert "not yet recorded as moved <span>1 vessel<" in out
+    assert "After the forecast ends <span>2 vessels<" in out
+    assert "Container ship" in out and "Porta-Contentores" not in out
 
 
 def teste_dark_mode():
@@ -1030,7 +1084,9 @@ TESTES = [teste_avaliar_hora_basico, teste_avaliar_hora_sem_dados,
           teste_estofa_ao_minuto, teste_ukc_por_avaliar_nunca_e_go,
           teste_digitraffic_escalas, teste_digitraffic_ais,
           teste_html_digitraffic, teste_timeline_e_curvas_alinhadas,
-          teste_tira_estados, teste_hora_porto, teste_resumo_landing,
+          teste_tira_estados, teste_hora_porto, teste_texto_cartao,
+          teste_motivos_com_unidades, teste_seta_da_corrente,
+          teste_html_navios_agrupados,
           teste_offsets_do_lote, teste_html_atualidade_e_fuso,
           teste_setor_circular, teste_ukc,
           teste_ukc_margem_ondulacao, teste_sentido_abaixo,
@@ -1038,7 +1094,7 @@ TESTES = [teste_avaliar_hora_basico, teste_avaliar_hora_sem_dados,
           teste_extrair_navios, teste_cardeal_seta,
           teste_html_timeline_interativa, teste_svg_mare,
           teste_filtrar_em_porto, teste_html_em_porto,
-          teste_resumo_janelas, teste_avaliar_navio,
+          teste_frases_janela, teste_avaliar_navio,
           teste_html_marcadores_navios, teste_html_aviso_apl,
           teste_ws_parse_frame, teste_haversine,
           teste_bbox_contem, teste_posicao_msg, teste_bearing,

@@ -86,8 +86,8 @@ ESTADO_NOME = {0: "verde", 1: "ambar", 2: "vermelho", SEM_DADOS: "none"}
 _GRAVIDADE = {0: 0, SEM_DADOS: 1, 1: 2, 2: 3}
 # Semântica GO/NO-GO (doc de análise, secção 8) para os textos de detalhe;
 # as cores/estados internos 0/1/2 e os nomes verde/ambar/vermelho mantêm-se.
-ESTADO_ROTULO = {0: "GO", 1: "conditional GO", 2: "NO-GO",
-                 SEM_DADOS: "insufficient data"}
+ESTADO_ROTULO = {0: "GO", 1: "Conditional GO", 2: "NO-GO",
+                 SEM_DADOS: "Insufficient data"}
 # Rótulos UI (inglês) para os tipos internos de estofa PM/BM — os
 # identificadores internos ficam em PT (convenção), só a UI é traduzida.
 ESTOFA_ROTULO = {"PM": "HW", "BM": "LW"}
@@ -100,6 +100,23 @@ UNIDADE_PARAMETRO = {"swell_altura": "m", "swell_periodo": "s",
                      "rajada_kn": "kn", "visibilidade_m": "NM",
                      "corrente_kn": "kn"}
 METROS_POR_NM = 1852.0
+
+# Tipos de navio da APL (em português) -> inglês, só para apresentação: as
+# regras por tipo ([[regra_navio]]) comparam com o texto original.
+TIPOS_APL_EN = {
+    "Porta-Contentores": "Container ship", "Cruzeiro": "Cruise ship",
+    "Carga Geral": "General cargo", "Graneleiro": "Bulk carrier",
+    "Carga Geral / Contentores": "General cargo / container",
+    "Empurrador": "Pusher tug", "Pontão": "Pontoon", "Draga": "Dredger",
+    "Estrutura Flutuante": "Floating structure", "Tanque": "Tanker",
+    "Tanque / Químico (alto mar)": "Chemical tanker",
+    "Tanque / LNG e LPG": "LNG/LPG tanker",
+    "Tanque / Gás Petróleo Liquefeito (LPG)": "LPG tanker",
+    "Tanque / Petroleiro": "Oil tanker", "Navio Guerra": "Naval vessel",
+    "Navio Auxiliar": "Auxiliary vessel",
+    "Veleiro Escola": "Sail training ship", "Rebocador": "Tug",
+    "Passageiros (não especificado)": "Passenger vessel",
+    "Passageiros não discriminado": "Passenger vessel"}
 
 # Valores "não disponível" do standard AIS (semântica fixa, não limiares).
 AIS_SOG_INDISPONIVEL = 102.3
@@ -354,18 +371,32 @@ def recolher_meteomar(porto: dict, horas: int) -> list[dict]:
 # ---------------------------------------------------------------------------
 # Motor de regras
 # ---------------------------------------------------------------------------
-def avaliar_hora(hora: dict, regras: dict) -> tuple[int, list[str]]:
-    """Devolve (estado, motivos) para uma hora de previsão: 0/1/2, ou
-    SEM_DADOS se nenhuma regra disparar mas alguma não puder ser avaliada por
-    falta de dados — ausência de dados nunca conta como GO."""
-    estado, motivos, em_falta = 0, [], []
+def _fmt_valor(parametro: str, valor: float) -> str:
+    """Valor horário com a unidade de apresentação (visibilidade em NM)."""
+    if parametro == "visibilidade_m":
+        valor = round(valor / METROS_POR_NM, 1)
+    unidade = UNIDADE_PARAMETRO.get(parametro, "")
+    return f"{valor:g} {unidade}".strip()
+
+
+def _avaliar_regras(hora: dict, regras: dict) -> tuple[list, list[str]]:
+    """Avalia cada regra numa hora. Devolve (disparos, em_falta): disparos é
+    uma lista de (estado, índice da regra, motivo), os mais graves primeiro;
+    em_falta descreve as regras que não puderam ser avaliadas."""
+    disparos, em_falta = [], []
     dir_por_parametro = {"swell_altura": "swell_dir", "onda_altura": "onda_dir",
                          "vento_kn": "vento_dir", "rajada_kn": "vento_dir"}
-    for r in regras.get("regra", []):
+    for k, r in enumerate(regras.get("regra", [])):
         val = hora.get(r["parametro"])
         if val is None:
             em_falta.append(f"no data: {r['descricao']}")
             continue
+        # sentido "abaixo": o valor é mau quando está ABAIXO do limiar
+        # (ex.: visibilidade). Por defeito ("acima"), mau é quando ≥ limiar.
+        abaixo = r.get("sentido") == "abaixo"
+
+        def atinge(limiar):
+            return val <= limiar if abaixo else val >= limiar
         # setor direcional opcional (suporta sectores que cruzam o Norte,
         # ex.: dir_min=300, dir_max=60)
         if "dir_min" in r:
@@ -373,9 +404,7 @@ def avaliar_hora(hora: dict, regras: dict) -> tuple[int, list[str]]:
             d = hora.get(dchave) if dchave else None
             if d is None:
                 # sem direção só há dúvida se o valor atingir o limiar
-                atinge = (val <= r["ambar"] if r.get("sentido") == "abaixo"
-                          else val >= r["ambar"])
-                if atinge:
+                if atinge(r["ambar"]):
                     em_falta.append(f"no direction data: {r['descricao']}")
                 continue
             if r["dir_min"] <= r["dir_max"]:
@@ -384,25 +413,31 @@ def avaliar_hora(hora: dict, regras: dict) -> tuple[int, list[str]]:
                 dentro = d >= r["dir_min"] or d <= r["dir_max"]
             if not dentro:
                 continue
-        # sentido "abaixo": o valor é mau quando está ABAIXO do limiar
-        # (ex.: visibilidade). Por defeito ("acima"), mau é quando ≥ limiar.
-        if r.get("sentido") == "abaixo":
-            if val <= r["vermelho"]:
-                estado = max(estado, 2)
-                motivos.append(f"{r['descricao']}: {val:g} ≤ {r['vermelho']:g}")
-            elif val <= r["ambar"]:
-                estado = max(estado, 1)
-                motivos.append(f"{r['descricao']}: {val:g} ≤ {r['ambar']:g}")
-        else:
-            if val >= r["vermelho"]:
-                estado = max(estado, 2)
-                motivos.append(f"{r['descricao']}: {val:g} ≥ {r['vermelho']:g}")
-            elif val >= r["ambar"]:
-                estado = max(estado, 1)
-                motivos.append(f"{r['descricao']}: {val:g} ≥ {r['ambar']:g}")
+        estado = (2 if atinge(r["vermelho"]) else 1 if atinge(r["ambar"]) else 0)
+        if estado:
+            limiar = r["vermelho"] if estado == 2 else r["ambar"]
+            disparos.append((estado, k, (
+                f"{r['descricao']}: {_fmt_valor(r['parametro'], val)} "
+                f"(limit {_fmt_valor(r['parametro'], limiar)})")))
+    disparos.sort(key=lambda d: -d[0])
+    return disparos, em_falta
+
+
+def avaliar_hora(hora: dict, regras: dict) -> tuple[int, list[str]]:
+    """Devolve (estado, motivos) para uma hora de previsão: 0/1/2, ou
+    SEM_DADOS se nenhuma regra disparar mas alguma não puder ser avaliada por
+    falta de dados — ausência de dados nunca conta como GO."""
+    disparos, em_falta = _avaliar_regras(hora, regras)
+    estado = disparos[0][0] if disparos else 0
     if em_falta:
         estado = _pior(estado, SEM_DADOS)
-    return estado, motivos + em_falta
+    return estado, [d[2] for d in disparos] + em_falta
+
+
+def causa_dominante(hora: dict, regras: dict) -> int | None:
+    """Índice em regras["regra"] da regra mais grave que disparou, ou None."""
+    disparos, _ = _avaliar_regras(hora, regras)
+    return disparos[0][1] if disparos else None
 
 
 def avaliar_ukc(calado: float, nivel_mar, regras: dict, onda_altura=None,
@@ -473,24 +508,36 @@ def avaliar_navio_tipo(navio: dict, hora: dict, regras: dict) -> list[tuple[int,
 
 
 def detetar_estofas(previsao: list[dict], regras: dict) -> list[dict]:
-    """Deteta preia-mares/baixa-mares (máximos/mínimos locais) na curva de
-    nivel_mar — mesma lógica de deteção usada em gerar_svg_mare. Devolve
-    lista de {"indice", "tipo": "PM"/"BM", "tempo"}. `regras` é aceite para
-    consistência de assinatura (janela_min de [estofa] é usada pelos
-    chamadores, não aqui). NOTA: a estofa da CORRENTE não coincide
-    necessariamente com a PM/BM do nível modelado (ver [estofa] em
-    regras.toml) — desfasamento local não calibrado."""
-    valores = [h.get("nivel_mar") for h in previsao]
-    pares = [(i, v) for i, v in enumerate(valores) if v is not None]
+    """Deteta preia-mares/baixa-mares na curva de nivel_mar. Devolve lista de
+    {"indice", "tipo": "PM"/"BM", "tempo"}, alternando PM e BM. Só conta um
+    extremo quando o nível se afasta dele `amplitude_min_m` ([estofa]) — em
+    mares quase sem maré, as oscilações do modelo não são marés. NOTA: a
+    estofa da CORRENTE não coincide necessariamente com a PM/BM do nível
+    modelado — desfasamento local não calibrado."""
+    minimo = regras.get("estofa", {}).get("amplitude_min_m", 0)
+    pares = [(i, h["nivel_mar"]) for i, h in enumerate(previsao)
+             if h.get("nivel_mar") is not None]
+    if not pares:
+        return []
     estofas = []
-    for k in range(1, len(pares) - 1):
-        i, v = pares[k]
-        antes, depois = pares[k - 1][1], pares[k + 1][1]
-        pm = v >= antes and v > depois
-        bm = v <= antes and v < depois
-        if pm or bm:
-            estofas.append({"indice": i, "tipo": "PM" if pm else "BM",
-                            "tempo": previsao[i]["tempo"]})
+
+    def marcar(ponto, tipo):
+        if ponto[0] != pares[0][0]:   # o início da série não é um extremo
+            estofas.append({"indice": ponto[0], "tipo": tipo,
+                            "tempo": previsao[ponto[0]]["tempo"]})
+    alto = baixo = pares[0]
+    sentido = 0   # 1 a encher, -1 a vazar, 0 ainda por saber
+    for p in pares[1:]:
+        if sentido >= 0 and p[1] >= alto[1]:
+            alto = p
+        if sentido <= 0 and p[1] <= baixo[1]:
+            baixo = p
+        if sentido >= 0 and p[1] < alto[1] and p[1] <= alto[1] - minimo:
+            marcar(alto, "PM")
+            sentido, baixo = -1, p
+        elif sentido <= 0 and p[1] > baixo[1] and p[1] >= baixo[1] + minimo:
+            marcar(baixo, "BM")
+            sentido, alto = 1, p
     return estofas
 
 
@@ -505,13 +552,13 @@ def avaliar_navio(n: dict, previsao: list[dict], avaliacoes: list[tuple],
     idx_na_previsao); estado é None se não houver hora reconhecida ou esta
     cair fora do horizonte."""
     if n["momento"] is None:
-        return None, ["no recognisable date in the APL data"], None, None
+        return None, ["no recognisable date in the port-call data"], None, None
     alvo = n["momento"].strftime("%Y-%m-%dT%H:00")
     idx = next((i for i, h in enumerate(previsao) if h["tempo"] == alvo), None)
     if idx is None:
-        return None, ["outside the forecast horizon"], None, None
+        return None, ["after the end of the forecast"], None, None
     estado_n, motivos_n = avaliacoes[idx]
-    motivos_n = list(motivos_n) or ["conditions within thresholds"]
+    motivos_n = list(motivos_n)
     ukc = avaliar_ukc(n["calado"], previsao[idx]["nivel_mar"], regras,
                       previsao[idx].get("onda_altura"), profundidade_zh)
     # sem UKC avaliado, o melhor que se pode dizer é "conditional GO"
@@ -531,6 +578,8 @@ def avaliar_navio(n: dict, previsao: list[dict], avaliacoes: list[tuple],
     for est_nav, motivo_nav in avaliar_navio_tipo(n, previsao[idx], regras):
         estado_n = _pior(estado_n, est_nav)
         motivos_n.append(motivo_nav)
+    if not avaliacoes[idx][1]:
+        motivos_n.insert(0, "weather and sea within limits")
     nota_estofa = None
     if estofas:
         janela_estofa = regras.get("estofa", {}).get("janela_min")
@@ -543,11 +592,8 @@ def avaliar_navio(n: dict, previsao: list[dict], avaliacoes: list[tuple],
         hh_estofa = prox["tempo"][11:13]
         rot_estofa = ESTOFA_ROTULO.get(prox["tipo"], prox["tipo"])
         if janela_estofa and delta_min <= janela_estofa:
-            nota_estofa = (f"ETA within {delta_min:g} min of slack water "
-                           f"({rot_estofa} {hh_estofa}h)")
-        else:
-            nota_estofa = (f"ETA outside the slack-water window "
-                           f"({rot_estofa} {hh_estofa}h)")
+            nota_estofa = (f"{delta_min:g} min from modelled "
+                           f"{rot_estofa} ({hh_estofa}:00)")
     return estado_n, motivos_n, nota_estofa, idx
 
 
@@ -565,53 +611,76 @@ def _fmt_dia_hora(tempo_iso: str) -> str:
     return f"{DIAS_SEMANA_ABREV[dt.weekday()]} {dt.strftime('%H')}:00"
 
 
-def resumo_janelas(previsao: list[dict], avaliacoes: list[tuple],
-                    agora: datetime | None = None) -> list[str]:
-    """Frases de resumo calculadas a partir de 'agora': a próxima sequência
-    contínua de horas verdes (GO) com duração >= JANELA_MIN_HORAS, e a
-    próxima hora vermelha (NO-GO). Devolve 0-2 frases."""
-    agora = agora or datetime.now()
-    agora_iso = agora.strftime("%Y-%m-%dT%H:00")
-    inicio = next((i for i, h in enumerate(previsao) if h["tempo"] >= agora_iso), 0)
-    n = len(previsao)
-    frases = []
-    i = inicio
-    while i < n:
-        if avaliacoes[i][0] != 0:
-            i += 1
-            continue
-        j = i
-        while j < n and avaliacoes[j][0] == 0:
+def _fim_hora(tempo_iso: str) -> str:
+    """A hora seguinte: uma hora GO às 23:00 dura até às 00:00."""
+    dt = datetime.strptime(tempo_iso, "%Y-%m-%dT%H:%M") + timedelta(hours=1)
+    return dt.strftime("%Y-%m-%dT%H:%M")
+
+
+def frases_janela(previsao: list[dict], estados: list[int], i: int) -> list[str]:
+    """Frases sobre o que vem a seguir, vistas da hora de índice `i`: até
+    quando dura o GO (ou a próxima janela GO com duração >= JANELA_MIN_HORAS)
+    e o próximo NO-GO. Distingue o fim da janela do fim da previsão."""
+    n = len(estados)
+    fim_prev = _fmt_dia_hora(_fim_hora(previsao[-1]["tempo"]))
+
+    def fim_verde(j):
+        while j < n and estados[j] == 0:
             j += 1
-        if j - i >= JANELA_MIN_HORAS:
-            ini, fim = previsao[i]["tempo"], previsao[j - 1]["tempo"]
-            # o dia do fim só se omite quando é o mesmo do início
-            fim_txt = (f"{fim[11:13]}:00" if fim[:10] == ini[:10]
-                       else _fmt_dia_hora(fim))
-            frases.append(f"Next continuous GO window: {_fmt_dia_hora(ini)}"
-                          f"–{fim_txt} ({j - i} h)")
-            break
-        i = j
-    prox_no_go = next((h for h, a in zip(previsao[inicio:], avaliacoes[inicio:])
-                       if a[0] == 2), None)
-    if prox_no_go:
-        frases.append(f"Next NO-GO: {_fmt_dia_hora(prox_no_go['tempo'])}")
+        return j
+
+    if estados[i] == 0:
+        j = fim_verde(i)
+        if j == n:
+            return [f"GO until the forecast ends, {fim_prev}."]
+        rotulo = ESTADO_ROTULO[estados[j]]
+        rotulo = rotulo if estados[j] == 2 else rotulo[0].lower() + rotulo[1:]
+        frases = [f"GO until {_fmt_dia_hora(previsao[j]['tempo'])}, then {rotulo}."]
+        if estados[j] == 2:
+            return frases
+    else:
+        k = i
+        while k < n:
+            j = fim_verde(k)
+            if j - k >= JANELA_MIN_HORAS:
+                break
+            k = max(j, k + 1)
+        if k >= n:
+            frases = [f"No GO window of {JANELA_MIN_HORAS} h or more before "
+                      f"the forecast ends, {fim_prev}."]
+        elif j == n:
+            frases = [f"Next GO window: from {_fmt_dia_hora(previsao[k]['tempo'])} "
+                      f"until at least {fim_prev}, when the forecast ends."]
+        else:
+            frases = [f"Next GO window: {_fmt_dia_hora(previsao[k]['tempo'])} to "
+                      f"{_fmt_dia_hora(previsao[j]['tempo'])} ({j - k} h)."]
+        if estados[i] == 2:
+            return frases
+    prox = next((k for k in range(i, n) if estados[k] == 2), None)
+    if prox is not None:
+        frases.append(f"Next NO-GO: {_fmt_dia_hora(previsao[prox]['tempo'])}.")
     return frases
 
 
-def resumo_landing(previsao: list[dict], avaliacoes: list[tuple],
-                   agora: datetime) -> tuple[int, str | None]:
-    """(estado da hora corrente, próxima janela verde) para o cartão da
-    landing. `agora` é a hora LOCAL do porto (ver hora_porto). A janela é
-    "now", um texto "Sat 14:00", ou None se não houver."""
-    agora_iso = agora.strftime("%Y-%m-%dT%H:00")
-    idx = next((i for i, h in enumerate(previsao) if h["tempo"] >= agora_iso), 0)
-    estado = avaliacoes[idx][0]
-    if estado == 0:
-        return estado, "now"
-    prox = next((h for h, a in zip(previsao[idx:], avaliacoes[idx:])
-                 if a[0] == 0), None)
-    return estado, _fmt_dia_hora(prox["tempo"]) if prox else None
+def texto_cartao(estados, causas, i: int, inicio: datetime,
+                 nomes: list[str]) -> tuple[int, str, str]:
+    """(estado, linha 1, linha 2) de um porto na landing, na hora de índice
+    `i`: estado com a causa, e o que muda a seguir. `causas` tem o índice em
+    `nomes` por hora (ou None). O JS da landing repete esta lógica para a
+    hora de quem abre a página — manter a par."""
+    if not 0 <= i < len(estados):
+        return SEM_DADOS, "No data", "No forecast for this hour"
+    est = estados[i]
+    linha1 = {0: "GO", 1: "Conditional", 2: "NO-GO", SEM_DADOS: "No data"}[est]
+    if causas[i] is not None:
+        linha1 += f": {nomes[causas[i]]}"
+    j = next((k for k in range(i, len(estados))
+              if (estados[k] != 0) == (est == 0)), None)
+    if j is None:
+        return est, linha1, ("to the end of the forecast" if est == 0
+                             else "No GO in the forecast")
+    quando = _fmt_dia_hora((inicio + timedelta(hours=j)).strftime("%Y-%m-%dT%H:%M"))
+    return est, linha1, ("until " if est == 0 else "GO from ") + quando
 
 
 SETORES = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
@@ -1097,7 +1166,8 @@ def recolher_ais_global(chave: str, portos: list[dict],
 
 def cardeal_seta_rumo(graus) -> tuple[str, str]:
     """Como cardeal_seta, mas para rumos (COG — course over ground) que já
-    apontam para onde o navio SEGUE, ao contrário de swell/vento/corrente
+    apontam para onde o navio SEGUE — e para a corrente, cuja direção no
+    Open-Meteo também é "para onde" —, ao contrário de swell/vento
     (proveniência): sem a inversão de 180°."""
     if graus is None:
         return "", ""
@@ -1373,29 +1443,32 @@ def filtrar_em_porto(registos, agora=None) -> list[dict]:
 # Largura de uma hora na timeline (px). Células, marcadores e curvas usam
 # todos este valor — é o que os mantém alinhados.
 PASSO_HORA = 30
+# Navios à vista em cada dia, antes de "Show N more" (apresentação).
+MAX_NAVIOS_ABERTOS = 12
 
 
 def gerar_svg_serie(previsao, campo, classe, altura=56, passo=PASSO_HORA,
-                    marcar_extremos=False, linha_zero=False,
-                    extra_campo=None) -> str:
-    """Sparkline genérica alinhada à timeline (um `passo` px por hora, mesmo
-    grid das células). `campo`: chave numérica em cada hora de `previsao`.
-    `extra_campo`: 2ª série opcional desenhada tracejada na mesma escala
-    (ex.: rajada sobreposta ao vento médio). `marcar_extremos`: anota
-    máximos/mínimos locais com hora+valor (usado pela maré). `linha_zero`:
-    desenha uma linha de referência no valor 0. Devolve "" se faltarem
-    dados. Generaliza a antiga gerar_svg_mare (ver wrapper abaixo)."""
-    valores = [h.get(campo) for h in previsao]
-    pares = [(i, v) for i, v in enumerate(valores) if v is not None]
+                    extremos=None, linha_zero=False, extra_campo=None,
+                    limites=(), maximo_diario=False) -> str:
+    """Curva alinhada à timeline (um `passo` px por hora, mesmo grid das
+    células). `extra_campo`: 2ª série tracejada na mesma escala (ex.: vento
+    médio sob a rajada). `extremos`: saída de detetar_estofas, anotada com
+    hora+valor (maré). `linha_zero`: referência no valor 0. `limites`: lista
+    de (valor, classe CSS, texto); com limites a escala começa em 0, para a
+    distância ao limite se ler. `maximo_diario`: anota o máximo de cada dia.
+    Devolve "" se faltarem dados."""
+    pares = [(i, h[campo]) for i, h in enumerate(previsao)
+             if h.get(campo) is not None]
     if len(pares) < 3:
         return ""
-    extra_pares = ([(i, h.get(extra_campo)) for i, h in enumerate(previsao)
+    extra_pares = ([(i, h[extra_campo]) for i, h in enumerate(previsao)
                     if h.get(extra_campo) is not None] if extra_campo else [])
-    todos = [v for _, v in pares] + [v for _, v in extra_pares]
-    vmin, vmax = min(todos), max(todos)
+    todos = [v for _, v in pares + extra_pares] + [li[0] for li in limites]
+    vmin, vmax = (0 if limites else min(todos)), max(todos)
     amp = (vmax - vmin) or 1.0
-    m_topo, m_base = (22, 20) if marcar_extremos else (6, 6)
+    m_topo, m_base = (22, 20) if extremos else (18, 4)
     util = altura - m_topo - m_base
+    largura = len(previsao) * passo
 
     def xy(i, v):
         return i * passo + passo / 2, m_topo + (vmax - v) / amp * util
@@ -1405,53 +1478,61 @@ def gerar_svg_serie(previsao, campo, classe, altura=56, passo=PASSO_HORA,
                           for x, y in (xy(i, v) for i, v in lista))
         return f"<polyline points='{pontos}' class='{cls}'/>"
 
-    marcas = []
-    if marcar_extremos:
-        for k in range(1, len(pares) - 1):
-            i, v = pares[k]
-            antes, depois = pares[k - 1][1], pares[k + 1][1]
-            pm = v >= antes and v > depois
-            bm = v <= antes and v < depois
-            if not (pm or bm):
-                continue
-            x, y = xy(i, v)
-            dy = -7 if pm else 16
-            marcas.append(f"<text x='{x:.0f}' y='{y + dy:.1f}' "
-                          f"text-anchor='middle' class='{classe}-rot'>"
-                          f"{previsao[i]['tempo'][11:13]}h {v:+.1f}</text>")
-    largura = len(previsao) * passo
-    linha0 = ""
-    if linha_zero and vmin <= 0 <= vmax:
-        y0 = m_topo + vmax / amp * util
-        linha0 = (f"<line x1='0' y1='{y0:.1f}' x2='{largura}' "
-                  f"y2='{y0:.1f}' class='{classe}-msl'/>")
-    area = ""
-    if classe == "mare":
-        base = f"{xy(pares[-1][0], 0)[0]:.0f},{altura} {xy(pares[0][0], 0)[0]:.0f},{altura}"
+    def horizontal(v, cls):
+        y = xy(0, v)[1]
+        return (f"<line x1='0' y1='{y:.1f}' x2='{largura}' y2='{y:.1f}' "
+                f"class='{cls}'/>")
+
+    def texto(i, v, dy, txt, cls):
+        x, y = xy(i, v)
+        # não deixar o texto sair pelas pontas
+        x = min(max(x, 32), largura - 32)
+        return (f"<text x='{x:.0f}' y='{y + dy:.1f}' text-anchor='middle' "
+                f"class='{cls}'>{txt}</text>")
+
+    partes = []
+    if classe == "mare" or limites:
+        (x0, _), (x1, _) = xy(pares[0][0], 0), xy(pares[-1][0], 0)
         pts = " ".join(f"{x:.0f},{y:.1f}" for x, y in (xy(i, v) for i, v in pares))
-        area = f"<polygon points='{pts} {base}' class='mare-area'/>"
-    extra_svg = polilinha(extra_pares, f"{classe}-linha2") if extra_pares else ""
+        partes.append(f"<polygon points='{pts} {x1:.0f},{altura} "
+                      f"{x0:.0f},{altura}' class='area'/>")
+    if linha_zero and vmin <= 0 <= vmax:
+        partes.append(horizontal(0, f"{classe}-msl"))
+    partes += [horizontal(v, cls) for v, cls, _ in limites]
+    if extra_pares:
+        partes.append(polilinha(extra_pares, f"{classe}-linha2"))
+    partes.append(polilinha(pares, f"{classe}-linha"))
+    for es in extremos or []:
+        v = previsao[es["indice"]][campo]
+        partes.append(texto(
+            es["indice"], v, -7 if es["tipo"] == "PM" else 16,
+            f"{es['tempo'][11:13]}h {round(v, 1) + 0.0:+.1f}", "rot"))
+    if maximo_diario:
+        por_dia = {}
+        for i, v in pares:
+            dia = previsao[i]["tempo"][:10]
+            if dia not in por_dia or v > por_dia[dia][1]:
+                por_dia[dia] = (i, v)
+        partes += [texto(i, v, -6, f"{v:.3g}", "rot") for i, v in por_dia.values()]
     return (f"<svg class='{classe}' width='{largura}' height='{altura}' "
-            f"viewBox='0 0 {largura} {altura}' aria-hidden='true'>{area}{linha0}"
-            f"{polilinha(pares, classe + '-linha')}{extra_svg}"
-            f"{''.join(marcas)}</svg>")
+            f"viewBox='0 0 {largura} {altura}' aria-hidden='true'>"
+            f"{''.join(partes)}</svg>")
 
 
-def gerar_svg_mare(previsao, passo=PASSO_HORA, alto=84) -> str:
-    """Curva do nível do mar (modelo, rel. MSL) alinhada à timeline, com
-    PM/BM anotadas — wrapper de compatibilidade sobre gerar_svg_serie
-    (output idêntico ao da implementação original)."""
+def gerar_svg_mare(previsao, regras=None, alto=84) -> str:
+    """Curva do nível do mar (modelo, rel. MSL) com PM/BM anotadas."""
     return gerar_svg_serie(previsao, "nivel_mar", "mare", altura=alto,
-                           passo=passo, marcar_extremos=True, linha_zero=True)
+                           extremos=detetar_estofas(previsao, regras or {}),
+                           linha_zero=True)
 
 
 COR = {0: "#1B7F53", 1: "#F2B632", 2: "#C7362B", SEM_DADOS: "#5C6E7C"}
 
 # Favicon inline (sem ficheiros externos): círculo verde/âmbar simples.
 _FAVICON_SVG = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'>"
-                "<circle cx='16' cy='16' r='14' fill='#1E7A5A'/>"
-                "<path d='M16 2a14 14 0 0 1 0 28z' fill='#E2B93B'/>"
-                "<circle cx='16' cy='16' r='14' fill='none' stroke='#1B2A38' "
+                "<circle cx='16' cy='16' r='14' fill='#1B7F53'/>"
+                "<path d='M16 2a14 14 0 0 1 0 28z' fill='#F2B632'/>"
+                "<circle cx='16' cy='16' r='14' fill='none' stroke='#0C2536' "
                 "stroke-width='2'/></svg>")
 FAVICON_HREF = "data:image/svg+xml," + urllib.parse.quote(_FAVICON_SVG)
 
@@ -1482,7 +1563,7 @@ JS_ATUALIDADE = """
     aviso.hidden = false;
     if (b.classList.contains('desatualizado')) { return; }
     b.classList.add('desatualizado');
-    todos('.cartao-estado', function (x) { x.textContent = 'outdated data'; });
+    todos('.cartao-estado', function (x) { x.textContent = 'Outdated'; });
     todos('.cel', function (c) {
       c.dataset.rotulo = 'outdated data';
       c.dataset.motivos = '';
@@ -1492,8 +1573,33 @@ JS_ATUALIDADE = """
     var det = document.getElementById('detalhe');
     if (det) { det.hidden = true; }
   }
+  function mostrarIdade() {
+    var min = Math.max(0, Math.floor((Date.now() - gerado) / 60000));
+    var el = document.getElementById('idade');
+    if (el) {
+      el.textContent = min < 1 ? '(just now)' : min < 60
+        ? '(' + min + ' min ago)' : '(' + Math.floor(min / 60) + ' h ago)';
+    }
+  }
   verificar();
-  setInterval(verificar, 60000);
+  mostrarIdade();
+  // recarrega ao fim de 15 min, mas só se ninguém estiver a usar a página
+  // (senão perdiam-se o filtro, a hora escolhida e as secções abertas)
+  var aberta = Date.now(), ultimo = 0;
+  ['pointerdown', 'keydown', 'scroll'].forEach(function (ev) {
+    addEventListener(ev, function () { ultimo = Date.now(); }, { passive: true });
+  });
+  function talvezRecarregar() {
+    if (Date.now() - aberta > 900000 && Date.now() - ultimo > 300000) {
+      location.reload();
+    }
+  }
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) { verificar(); mostrarIdade(); talvezRecarregar(); }
+  });
+  setInterval(function () {
+    verificar(); mostrarIdade(); talvezRecarregar();
+  }, 60000);
 })();
 </script>"""
 
@@ -1503,7 +1609,8 @@ CSS_ATUALIDADE = """
  .desatualizado .farol, .desatualizado .cel { background:#5C6E7C !important; }
  .desatualizado .glifo, .desatualizado .marcadores-navios,
  .desatualizado #resumo-agora, .desatualizado .contagens,
- .desatualizado .tira, .desatualizado .eixo,
+ .desatualizado .tira, .desatualizado .eixo, .desatualizado .cartao-prox,
+ .desatualizado .ordem,
  .desatualizado section[data-perecivel] { display:none; }
 """
 
@@ -1530,17 +1637,19 @@ JS_PAINEL = """
            valor + '</div>' : '';
   }
   function mostrar(c) {
-    cels.forEach(function (x) { x.classList.remove('sel'); });
+    cels.forEach(function (x) { x.classList.remove('sel'); x.tabIndex = -1; });
     c.classList.add('sel');
+    c.tabIndex = 0;
     var t = c.dataset.t;
     var dia = new Date(t + ':00Z').toLocaleDateString('en-GB',
       { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'UTC' });
     var partes = ['<div class="det-cab"><b>' + dia + ', ' + t.slice(11, 16) +
                   '</b><br>' + c.dataset.rotulo + '</div>'];
-    if (c.dataset.motivos) {
+    if (c.dataset.motivos && !c.classList.contains('agora')) {
       partes.push('<div class="det-mot">' + c.dataset.motivos + '</div>');
     }
-    partes.push(linha('Sea', c.dataset.mar));
+    partes.push(linha('Waves (total)', c.dataset.mar));
+    partes.push(linha('Swell', c.dataset.swell));
     partes.push(linha('Sea level', c.dataset.nivel));
     partes.push(linha('Wind', c.dataset.vento));
     partes.push(linha('Current', c.dataset.corrente));
@@ -1548,8 +1657,17 @@ JS_PAINEL = """
     det.innerHTML = partes.join('');
     det.hidden = false;
   }
-  cels.forEach(function (c) {
+  // uma só paragem de Tab; dentro da timeline andam as setas
+  cels.forEach(function (c, i) {
     c.addEventListener('click', function () { mostrar(c); });
+    c.addEventListener('keydown', function (ev) {
+      var j = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0,
+                End: cels.length - 1 }[ev.key];
+      if (j === undefined || !cels[j]) { return; }
+      ev.preventDefault();
+      cels[j].focus();
+      mostrar(cels[j]);
+    });
   });
   // hora LOCAL DO PORTO (não a do browser): UTC + offset, lida em UTC
   var ag = new Date(Date.now() + Number(document.body.dataset.offsetS) * 1000);
@@ -1559,43 +1677,63 @@ JS_PAINEL = """
   var atual = document.querySelector('.cel[data-t="' + iso + '"]');
   if (atual) {
     atual.classList.add('agora');
-    atual.scrollIntoView({ inline: 'center', block: 'nearest' });
-    mostrar(atual);
+    var graf = document.querySelector('.grafico');
+    var irAgora = function () {
+      // só o gráfico se move, a página fica onde está; "agora" à esquerda,
+      // porque interessa o que vem a seguir
+      graf.scrollLeft = atual.offsetLeft - graf.offsetLeft - 2 * atual.offsetWidth;
+      mostrar(atual);
+    };
+    irAgora();
+    var bAgora = document.getElementById('ir-agora');
+    bAgora.hidden = false;
+    bAgora.addEventListener('click', irAgora);
     // o texto "Now" foi escrito na geração, que pode ter horas
     var res = document.getElementById('resumo-agora');
     if (res && document.getElementById('resumo-estado')) {
       res.dataset.estado = atual.dataset.estado;
       document.getElementById('resumo-estado').textContent = atual.dataset.rotulo;
       document.getElementById('resumo-motivo').textContent =
-        atual.dataset.motivos || 'Conditions within thresholds.';
+        atual.dataset.motivos || 'All conditions within limits.';
+      document.getElementById('resumo-janelas').textContent = atual.dataset.janela;
     }
   }
 
-  // marcadores de navios na timeline: toque leva ao cartão e destaca-o
+  var chipsF = Array.prototype.slice.call(document.querySelectorAll('.chip-filtro'));
+  var cartoesN = Array.prototype.slice.call(document.querySelectorAll('.navio[data-estado]'));
+  var diasN = Array.prototype.slice.call(document.querySelectorAll('.dia-navios'));
+  function filtrarNavios(f) {
+    chipsF.forEach(function (x) {
+      x.setAttribute('aria-pressed', String(x.dataset.filtro === f));
+    });
+    cartoesN.forEach(function (c) {
+      c.classList.toggle('hide', f !== 'todos' && c.dataset.estado !== f);
+    });
+    diasN.forEach(function (d) {
+      var ha = d.querySelector('.navio:not(.hide)') !== null;
+      d.classList.toggle('hide', !ha);
+      if (ha && f !== 'todos') { d.open = true; }
+    });
+  }
+  chipsF.forEach(function (b) {
+    b.addEventListener('click', function () { filtrarNavios(b.dataset.filtro); });
+  });
+
+  // marcadores de navios na timeline: toque abre o navio e destaca-o
   Array.prototype.slice.call(document.querySelectorAll('.nm-marca'))
     .forEach(function (b) {
       b.addEventListener('click', function () {
         var alvo = document.getElementById(b.dataset.alvo);
         if (!alvo) { return; }
+        filtrarNavios('todos');
+        for (var d = alvo.closest('.dia-navios'); d;
+             d = d.parentElement.closest('.dia-navios')) { d.open = true; }
+        alvo.open = true;
         alvo.scrollIntoView({ behavior: 'smooth', block: 'center' });
         alvo.classList.add('destaque');
         setTimeout(function () { alvo.classList.remove('destaque'); }, 1600);
       });
     });
-
-  // chips de filtro por estado dos navios
-  var chipsF = Array.prototype.slice.call(document.querySelectorAll('.chip-filtro'));
-  var cartoesN = Array.prototype.slice.call(document.querySelectorAll('.navio[data-estado]'));
-  chipsF.forEach(function (b) {
-    b.addEventListener('click', function () {
-      chipsF.forEach(function (x) { x.setAttribute('aria-pressed', 'false'); });
-      b.setAttribute('aria-pressed', 'true');
-      var f = b.dataset.filtro;
-      cartoesN.forEach(function (c) {
-        c.classList.toggle('hide', f !== 'todos' && c.dataset.estado !== f);
-      });
-    });
-  });
 })();
 </script>"""
 
@@ -1634,8 +1772,8 @@ CSS_BASE = """
 
 CSS_PORTO = """
  html { scroll-behavior:smooth; }
- h1 { font-size:clamp(32px, 9vw, 48px); margin:6px 0 4px; }
- header a { display:inline-block; padding:6px 0; }
+ h1 { font-size:clamp(32px, 9vw, 48px); margin:0 0 4px; }
+ header a { display:inline-block; padding:11px 0; }
  .resumo-agora { color:#fff; padding:20px 0 22px; background:#5C6E7C; }
  .resumo-agora[data-estado=verde] { background:var(--verde); }
  .resumo-agora[data-estado=ambar] { background:var(--ambar); color:#0C2536; }
@@ -1644,7 +1782,6 @@ CSS_PORTO = """
  .resumo-agora .estado-grande { font-size:clamp(40px, 12vw, 68px); font-weight:700;
                  line-height:1; letter-spacing:-.025em; margin:2px 0 10px; }
  .resumo-agora .janelas { margin-top:12px; font-weight:600; }
- .resumo-agora .janelas span { display:block; }
  section { padding:28px 0; border-bottom:1px solid var(--linha); }
  .scroll { overflow-x:auto; }
  .grafico { margin:0 -16px; padding:0 16px 8px; }
@@ -1661,24 +1798,27 @@ CSS_PORTO = """
  .cel .glifo { position:absolute; top:3px; left:0; right:0; text-align:center;
                font-size:12px; }
  .cel .marca-estofa { position:absolute; top:22px; left:0; right:0;
-                      text-align:center; font-size:11px; font-weight:700; }
+                      text-align:center; font-size:12px; font-weight:700; }
  .cel:focus-visible { z-index:2; }
  .cel.agora { box-shadow:inset 0 0 0 3px var(--mag); }
  .cel.sel::after { content:''; position:absolute; left:0; right:0; bottom:-6px;
                    height:4px; background:var(--tinta); }
- .nm-slot { flex:0 0 var(--passo); height:26px; font-size:14px; line-height:26px;
+ .nm-slot { flex:0 0 var(--passo); height:36px; font-size:16px; line-height:36px;
             text-align:center; }
- button.nm-marca { border:0; background:none; font-family:inherit; padding:0;
+ button.nm-marca { border:0; background:none; color:inherit; font-family:inherit; padding:0;
                    cursor:pointer; white-space:nowrap; }
- .nm-marca sup { font-size:10px; }
+ .nm-marca sup { font-size:12px; }
  .faixa { width:max-content; margin-top:12px; }
  .faixa-rotulo { position:sticky; left:0; display:inline-block; font-size:13px;
                  color:var(--suave); }
  .faixa svg { display:block; overflow:visible; }
- .mare-area { fill:#3B8DB8; opacity:.22; }
+ .area { fill:#3B8DB8; opacity:.18; }
  .mare-linha, .vento-linha, .onda-linha { fill:none; stroke:#3B8DB8; stroke-width:2; }
- .vento-linha2 { fill:none; stroke:#3B8DB8; stroke-width:1.5; stroke-dasharray:4 3; }
- .mare-rot { font-size:12px; font-weight:600; fill:currentColor; }
+ .vento-linha2 { fill:none; stroke:#3B8DB8; stroke-width:1; }
+ .lim-a, .lim-v { stroke-width:1.5; stroke-dasharray:6 4; stroke:#B97F00; }
+ .lim-v { stroke:var(--vermelho); }
+ .rot { font-size:12px; font-weight:600; fill:currentColor;
+        paint-order:stroke; stroke:var(--fundo); stroke-width:4px; stroke-linejoin:round; }
  .mare-msl { stroke:var(--suave); stroke-dasharray:3 4; }
  #detalhe { margin-top:14px; padding:14px 16px 16px; background:var(--realce);
             display:grid; grid-template-columns:repeat(auto-fit, minmax(140px, 1fr));
@@ -1692,30 +1832,45 @@ CSS_PORTO = """
  .legenda-item { display:inline-block; margin:4px 14px 0 0; }
  .dot { display:inline-block; width:11px; height:11px; margin-right:5px;
         border-radius:50%; vertical-align:-1px; }
- summary { cursor:pointer; padding:10px 0; font-weight:600; }
+ summary { cursor:pointer; padding:11px 0; font-weight:600; }
  .ressalva-mare, .sub-ais, .vazio, .legenda-nota { font-size:14px; color:var(--suave);
                  margin:4px 0 12px; max-width:70ch; }
- .chips-filtro { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:8px; }
- .chip-filtro { font:inherit; font-size:14px; min-height:44px; padding:0 14px;
+ .titulo-linha { display:flex; justify-content:space-between; align-items:center;
+                 gap:12px; margin-bottom:8px; }
+ .titulo-linha h2 { margin:0; }
+ #ir-agora, .chip-filtro { font:inherit; font-size:14px; min-height:44px; padding:0 14px;
                 border:1px solid var(--linha); background:none; color:inherit;
                 border-radius:22px; cursor:pointer; }
+ .chips-filtro { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px; }
  .chip-filtro[aria-pressed=true] { background:var(--tinta); color:var(--fundo);
                                    border-color:var(--tinta); }
- .navio { display:flex; gap:12px; padding:14px 0; border-top:1px solid var(--linha); }
- .navio .farol { margin-top:6px; }
- .navio-corpo { min-width:0; flex:1; }
- .navio.destaque { outline:3px solid var(--mag); outline-offset:4px; }
- .nnome-linha { display:flex; justify-content:space-between; align-items:baseline;
-                gap:12px; }
- .nnome { font-weight:700; font-size:17px; text-decoration-color:var(--suave);
-          text-decoration-thickness:1px; text-underline-offset:3px; }
+ .dia-navios { border-top:1px solid var(--linha); }
+ .dia-navios > summary { font-size:17px; font-weight:700; padding:14px 0; }
+ .dia-navios > summary span { font-size:14px; font-weight:400; color:var(--suave);
+                              margin-left:6px; }
+ .navio { border-top:1px solid var(--linha); }
+ .navio > summary { display:grid; grid-template-columns:48px 14px minmax(0,1fr) auto;
+                    gap:10px; align-items:center; min-height:56px; padding:8px 0;
+                    font-weight:400; list-style:none; }
+ .navio > summary::-webkit-details-marker { display:none; }
+ .navio .hora { font-size:14px; line-height:1.3; }
+ .navio[open] { background:var(--realce); margin:0 -8px; padding:0 8px; }
+ .navio.destaque { outline:3px solid var(--mag); outline-offset:6px; }
+ .navio-corpo { padding:0 0 12px 82px; font-size:14px; }
+ .navio-corpo p { margin:0; }
+ .navio-corpo ul { margin:4px 0 0; padding-left:18px; }
+ .navio-corpo a { display:inline-block; padding:12px 0 4px; }
+ .nnome { font-weight:700; font-size:16px; line-height:1.3; overflow-wrap:anywhere; }
+ small { display:block; font-size:14px; font-weight:400; color:var(--suave); }
  .nestado { font-size:14px; font-weight:600; white-space:nowrap; }
- .nmeta { font-size:15px; }
- .chips { display:flex; flex-wrap:wrap; gap:0 14px; font-size:14px; color:var(--suave); }
- .nmot { font-size:14px; margin:6px 0 0; padding-left:18px; }
- .navio summary { font-size:14px; padding:6px 0 0; color:var(--suave); }
+ .nav-linha { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:0 12px;
+              align-items:baseline; padding:6px 0 12px;
+              border-top:1px solid var(--linha); }
+ .nav-linha .nnome { padding:8px 0 4px; }
+ .nav-linha .nestado { font-weight:400; }
+ .nav-linha small, .nav-linha p { grid-column:1/-1; }
  .mov-subtitulo { font-size:16px; margin:18px 0 8px; }
- .nota-loa { font-size:14px; color:var(--mag); margin:4px 0 0; }
+ .nota-loa, .nota-ph { font-size:14px; color:var(--mag); margin:4px 0 0; }
  .aviso-apl { background:var(--ambar); color:#0C2536; font-size:14px;
               padding:12px 16px; }
  table { border-collapse:collapse; width:100%; font-size:15px; }
@@ -1751,34 +1906,46 @@ CSS_LANDING = """
                 letter-spacing:-.02em; }
  .contagens button[aria-pressed=true] { box-shadow:inset 0 -7px 0 var(--tinta); }
  .contagens button:focus-visible { outline-offset:-4px; outline-color:#fff; }
- #filtro { width:100%; margin:16px 0 0; padding:0 14px; height:48px; font:inherit;
+ .barra { display:flex; flex-wrap:wrap; gap:10px; margin:16px 0 4px; }
+ #filtro { flex:1 1 220px; padding:0 14px; height:48px; font:inherit;
            border:1px solid var(--suave); border-radius:4px; background:var(--fundo);
            color:var(--tinta); }
+ .ordem { display:flex; align-items:center; font-size:14px; color:var(--suave); }
+ .ordem button { font:inherit; min-height:48px; padding:0 14px; cursor:pointer;
+                 background:none; color:inherit; border:1px solid var(--linha); }
+ .ordem button + button { border-left:0; }
+ .ordem button[aria-pressed=true] { background:var(--tinta); color:var(--fundo);
+                                    border-color:var(--tinta); }
+ .ordem span { margin-right:8px; }
  .eixo { position:sticky; top:0; z-index:2; background:var(--fundo); display:grid;
-         grid-template-columns:repeat(var(--dias, 3), 1fr); font-size:13px; color:var(--suave);
-         padding:12px 0 6px; border-bottom:1px solid var(--linha); }
+         grid-template-columns:repeat(4, 1fr); font-size:13px; color:var(--suave);
+         padding:10px 0 6px; border-bottom:1px solid var(--linha); }
  .eixo span { border-left:1px solid var(--suave); padding-left:6px; }
- section.pais { padding:22px 0 0; }
- h2 { font-size:15px; margin:0; color:var(--suave); font-weight:600; }
- .cartao { display:grid; grid-template-columns:14px minmax(0,1fr) auto; gap:8px 10px;
-           align-items:center; padding:12px 0 14px; text-decoration:none;
+ #portos { list-style:none; margin:0; padding:0; }
+ .cartao { display:grid; grid-template-columns:14px minmax(0,1fr) auto 44px;
+           gap:0 10px; align-items:center; padding:6px 0 11px; position:relative;
            border-bottom:1px solid var(--linha); }
- a.cartao:hover .cartao-nome { text-decoration:underline; }
- .cartao-nome { font-weight:700; font-size:18px; }
- .cartao-estado { font-size:14px; text-align:right; }
- .cartao-sem-dados { color:var(--suave); }
- .cartao-estado { grid-column:3; grid-row:1; }
- .tira { grid-column:1/-1; grid-row:2; height:16px; position:relative; overflow:hidden; }
- .tira::before { content:''; position:absolute; inset:0 auto 0 0;
-                 width:var(--agora, 0%); background:var(--fundo); opacity:.72; }
- .tira::after { content:''; position:absolute; top:0; bottom:0; width:3px;
-                left:var(--agora, -9px); background:var(--tinta); }
+ .cartao-nome { font-weight:700; font-size:18px; text-decoration:none; }
+ a.cartao-nome::after { content:''; position:absolute; inset:0; }
+ a.cartao-nome:hover { text-decoration:underline; }
+ .cartao-pais, .cartao-prox { font-size:14px; color:var(--suave); }
+ .cartao-pais { grid-column:2; grid-row:2; }
+ .cartao-estado { font-size:15px; font-weight:600; text-align:right; }
+ .cartao-prox { grid-column:3; grid-row:2; text-align:right; }
+ .fixar { grid-column:4; grid-row:1/3; width:44px; height:44px; z-index:1;
+          border:0; background:none; color:var(--suave); font-size:22px;
+          cursor:pointer; padding:0; }
+ .fixar[aria-pressed=true] { color:var(--mag); }
+ .cartao-sem-dados .cartao-nome { color:var(--suave); }
+ .tira { grid-column:1/-1; grid-row:3; height:11px; margin-top:6px; }
  .nenhum { padding:24px 0; }
  @media (min-width:800px) {
-  .cartao { grid-template-columns:14px 190px minmax(0,1fr) 210px; }
-  .cartao-estado { grid-column:4; }
-  .tira { grid-column:3; grid-row:1; height:22px; }
-  .eixo { margin-left:224px; margin-right:220px; }
+  .cartao { grid-template-columns:14px 170px minmax(0,1fr) 220px 44px;
+            padding:10px 0; }
+  .tira { grid-column:3; grid-row:1/3; height:24px; margin:0; }
+  .cartao-estado, .cartao-prox { grid-column:4; }
+  .fixar { grid-column:5; }
+  .eixo { margin-left:204px; margin-right:284px; }
  }
 """
 
@@ -1786,15 +1953,10 @@ CSS_LANDING = """
 def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
                      ais=None, utc_offset_s=None) -> str:
     """Página de um porto (ports/<slug>.html), em inglês. As secções APL
-    (Arrivals/Departures/In port) só aparecem em portos com `apl = true`
-    no catálogo. A secção "Live movements (AIS-derived)" (entrada/saída/em
-    porto, classificados a partir do AIS) aparece em qualquer porto com
-    `ais_bbox` — desde carregar_portos, isso é todos. A secção "Live AIS
-    snapshot" (lista plana, sem classificação) é um artefacto anterior a
-    esta funcionalidade e continua reservada a portos com `ais_bbox`
-    EXPLÍCITO no catálogo (por agora, só Lisboa) — para os restantes, a
-    caixa é derivada (`ais_bbox_derivada`) e a listagem plana redundaria
-    com a secção de movimentos. `utc_offset_s` dá a hora local do porto
+    (Arrivals/Departures/In port) só aparecem em portos com fonte de escalas
+    (`apl` ou `digitraffic_locode`). A secção "Live movements (AIS-derived)"
+    aparece em qualquer porto com `ais_bbox` — desde carregar_portos, isso é
+    todos. `utc_offset_s` dá a hora local do porto
     (ver hora_porto); sem ele as horas de geração saem em UTC, rotuladas."""
     e = html.escape
     tem_apl = bool(porto.get("apl"))
@@ -1802,7 +1964,6 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
     tem_escalas = tem_apl or tem_dt
     fonte_escalas = "APL" if tem_apl else "Digitraffic"
     tem_ais = bool(porto.get("ais_bbox"))
-    tem_ais_legado = tem_ais and not porto.get("ais_bbox_derivada", False)
     agora_dt = hora_porto(utc_offset_s)
     agora = agora_dt.strftime("%d/%m/%Y %H:%M")
     rot_fuso = "local port time" if utc_offset_s is not None else "UTC"
@@ -1819,7 +1980,6 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
     # e os cartões de navios ------------------------------------------------
     estofas_globais = detetar_estofas(previsao, regras)
     estofa_por_indice = {es["indice"]: es["tipo"] for es in estofas_globais}
-    janela_estofa = regras.get("estofa", {}).get("janela_min")
 
     # --- resumo do estado atual, para o topo da secção timeline -----------
     agora_iso = agora_dt.strftime("%Y-%m-%dT%H:00")
@@ -1830,37 +1990,39 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
         est_a, mot_a = avaliacoes[idx_agora]
         rot_a = ESTADO_ROTULO[est_a]
         resumo_estado, estado_css = rot_a, ESTADO_NOME[est_a]
-        resumo_motivo = "; ".join(mot_a) or "Conditions within thresholds."
-    janelas_txt = resumo_janelas(previsao, avaliacoes, agora_dt)
+        resumo_motivo = "; ".join(mot_a) or "All conditions within limits."
+    estados = [a[0] for a in avaliacoes]
 
     # --- timeline: um botão por hora ----------------------------------------
     celulas = []
     for i, (hora, (estado, motivos)) in enumerate(zip(previsao, avaliacoes)):
         t = hora["tempo"]  # "2026-07-18T14:00"
         dia, hh = t[8:10], t[11:13]
-        mar_txt = ""
+        mar_txt = (f"{hora['onda_altura']:g} m"
+                   if hora.get("onda_altura") is not None else "")
+        swell_txt = ""
         if hora.get("swell_altura") is not None:
             nome, seta = cardeal_seta(hora.get("swell_dir"))
-            per = (f" · {hora['swell_periodo']:g} s"
+            per = (f", {hora['swell_periodo']:.1f} s"
                    if hora.get("swell_periodo") is not None else "")
-            mar_txt = f"swell {hora['swell_altura']:g} m {nome}{seta}{per}"
+            swell_txt = f"{hora['swell_altura']:g} m {nome}{seta}{per}"
         nivel_txt = (f"{hora['nivel_mar']:+g} m"
                      if hora.get("nivel_mar") is not None else "")
         vento_txt = ""
         if hora.get("vento_kn") is not None:
             nome, seta = cardeal_seta(hora.get("vento_dir"))
-            raj = (f" · gusts {hora['rajada_kn']:g} kn"
+            raj = (f", gusts {hora['rajada_kn']:g} kn"
                    if hora.get("rajada_kn") is not None else "")
             vento_txt = f"{hora['vento_kn']:g} kn {nome}{seta}{raj}"
         corrente_txt = ""
         if hora.get("corrente_kn") is not None:
-            nome, seta = cardeal_seta(hora.get("corrente_dir"))
-            corrente_txt = f"{hora['corrente_kn']:g} kn {nome}{seta}"
-        vis_txt = (f"{hora['visibilidade_m'] / 1000:.1f} km"
+            nome, seta = cardeal_seta_rumo(hora.get("corrente_dir"))
+            corrente_txt = f"{hora['corrente_kn']:g} kn"
+            if nome:
+                corrente_txt += f" towards {nome}{seta}"
+        vis_txt = (_fmt_valor("visibilidade_m", hora["visibilidade_m"])
                    if hora.get("visibilidade_m") is not None else "")
         mot_txt = "; ".join(motivos)
-        if estado == 1 and mot_txt:
-            mot_txt = "Constraints: " + mot_txt
         rotulo = ESTADO_ROTULO[estado]
         extra_cls = " cel-a" if estado == 1 else ""
         noite_cls = " cel-noite" if hora.get("e_dia") == 0 else ""
@@ -1882,7 +2044,7 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
         if mot_txt:
             aria += ". " + mot_txt
         if estofa_tipo:
-            aria += f". {rot_estofa} (slack water)"
+            aria += f". Modelled {rot_estofa}"
         if hora.get("e_dia") == 0:
             aria += ". Night"
         celulas.append(
@@ -1890,6 +2052,9 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
             f"{estofa_cls}' style='background:{COR[estado]}' data-t='{t}' "
             f"data-estado='{ESTADO_NOME[estado]}' data-rotulo='{e(rotulo)}' "
             f"data-motivos=\"{e(mot_txt)}\" data-mar=\"{e(mar_txt)}\" "
+            f"data-swell=\"{e(swell_txt)}\" "
+            f"data-janela=\"{e(' '.join(frases_janela(previsao, estados, i)))}\" "
+            f"tabindex='{-1 if i else 0}' "
             f"data-nivel=\"{e(nivel_txt)}\" data-vento=\"{e(vento_txt)}\" "
             f"data-corrente=\"{e(corrente_txt)}\" data-vis=\"{e(vis_txt)}\" "
             f"aria-label=\"{e(aria)}\">"
@@ -1907,67 +2072,103 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
                                  "motivos_n": motivos_n,
                                  "nota_estofa": nota_estofa, "idx": idx})
 
-    cartoes = []
-    contagens = {"verde": 0, "ambar": 0, "vermelho": 0, "none": 0}
-    for nv in navios_avaliados:
+    def _linha_navio(nv: dict) -> str:
+        """Um navio numa linha; tocar abre os detalhes."""
         estado_chave = ESTADO_NOME.get(nv["estado_n"], "none")
-        contagens[estado_chave] += 1
-        cor = COR.get(nv["estado_n"], "#5C6E7C")
-        rot_n = ESTADO_ROTULO.get(nv["estado_n"], "not assessed")
-        quando = (nv["momento"].strftime("%d/%m %H:%M")
-                  if nv["momento"] else "—")
-        chips = []
-        if nv.get("tipo"):
-            chips.append(f"<span class='chip'>{e(nv['tipo'])}</span>")
-        if nv["calado"]:
-            chips.append(f"<span class='chip'>draught {nv['calado']:g} m</span>")
-        if nv.get("zona"):
-            chips.append(f"<span class='chip'>{e(nv['zona'])}</span>")
-        chips_html = (f"<div class='chips'>{''.join(chips)}</div>"
-                     if chips else "")
-        itens_mot = list(nv["motivos_n"])
+        rot_n = ESTADO_ROTULO.get(nv["estado_n"], "Not assessed")
+        tipo = TIPOS_APL_EN.get(nv.get("tipo"), nv.get("tipo") or "")
+        sub = SENTIDO_ROTULO.get(nv["sentido"], nv["sentido"]).capitalize()
+        if tipo:
+            sub += f", {tipo}"
+        hora_n = nv["momento"].strftime("%H:%M") if nv["momento"] else "—"
+        if nv["grupo"] in ("atraso", "depois") and nv["momento"]:
+            hora_n = (f"{DIAS_SEMANA_ABREV[nv['momento'].weekday()]} "
+                      f"{nv['momento'].day}<br>{hora_n}")
+        motivos = list(nv["motivos_n"])
         if nv["nota_estofa"]:
-            itens_mot.append(nv["nota_estofa"])
-        nv_ais_match = (ais_por_imo.get(nv.get("imo")) or
-                        ais_por_nome.get(nv["nome"].strip().lower()))
-        if nv_ais_match:
-            d, sog = nv_ais_match.get("distancia_mn"), nv_ais_match.get("sog")
+            motivos.append(nv["nota_estofa"])
+        nv_ais = (ais_por_imo.get(nv.get("imo")) or
+                  ais_por_nome.get(nv["nome"].strip().lower()))
+        if nv_ais:
+            d, sog = nv_ais.get("distancia_mn"), nv_ais.get("sog")
             if d is not None and sog is not None:
-                itens_mot.append(f"AIS: {d:.1f} NM off the entrance, "
-                                 f"SOG {sog:.1f} kn")
-        mot_html = (("<ul class='nmot'>" +
-                    "".join(f"<li>{e(m)}</li>" for m in itens_mot) +
-                    "</ul>") if itens_mot else "")
-        # os GO não precisam de explicação à vista
-        if mot_html and nv["estado_n"] == 0:
-            mot_html = f"<details><summary>Checks</summary>{mot_html}</details>"
-        cartoes.append(f"""
-        <div class="navio" id="{nv['id']}" data-estado="{estado_chave}">
-          <span class="farol" style="background:{cor}" aria-hidden="true"></span>
-          <div class="navio-corpo">
-            <div class="nnome-linha"><a class="nnome"
-            href="{e(link_marinetraffic(nv['nome'], nv.get('imo')))}"
-            target="_blank" rel="noopener">{e(nv['nome'])}</a>
-            <span class="nestado">{e(rot_n)}</span></div>
-            <div class="nmeta">{e(SENTIDO_ROTULO.get(nv['sentido'], nv['sentido']))} · {quando}</div>
-            {chips_html}
-            {mot_html}
-          </div>
-        </div>""")
-    if not cartoes:
-        cartoes = ["<p class='vazio'>No vessels in the port-call data for this "
-                   "window.</p>"]
+                motivos.append(f"AIS: {d:.1f} NM off the entrance, "
+                               f"SOG {sog:.1f} kn")
+        dados = [x for x in (
+            f"Draught {nv['calado']:g} m" if nv["calado"] else "",
+            nv.get("zona") or "") if x]
+        itens = "".join(f"<li>{e(m)}</li>" for m in motivos)
+        return f"""
+<details class="navio" id="{nv['id']}" data-estado="{estado_chave}">
+ <summary><span class="hora">{hora_n}</span>
+  <span class="farol" style="background:{COR.get(nv['estado_n'], '#5C6E7C')}" aria-hidden="true"></span>
+  <span class="nnome">{e(nv['nome'])}<small>{e(sub)}</small></span>
+  <span class="nestado">{e(rot_n)}</span></summary>
+ <div class="navio-corpo"><p>{e(', '.join(dados))}</p><ul>{itens}</ul>
+  <a href="{e(link_marinetraffic(nv['nome'], nv.get('imo')))}" target="_blank"
+  rel="noopener">{e(nv['nome'])} on MarineTraffic</a></div>
+</details>"""
+
+    # agrupados: atrasados, um grupo por dia previsto, e além da previsão
+    contagens = {"verde": 0, "ambar": 0, "vermelho": 0, "none": 0}
+    grupos_navios: dict[str, list] = {}
+    for nv in navios_avaliados:
+        contagens[ESTADO_NOME.get(nv["estado_n"], "none")] += 1
+        if nv["idx"] is None and not (nv["momento"] and nv["momento"] < agora_dt):
+            nv["grupo"] = "depois"
+        elif nv["momento"] < agora_dt:
+            nv["grupo"] = "atraso"
+        else:
+            nv["grupo"] = nv["momento"].strftime("%Y-%m-%d")
+        grupos_navios.setdefault(nv["grupo"], []).append(nv)
+    blocos_navios, aberto = [], False
+    for chave in sorted(grupos_navios, key=lambda g: {"atraso": "0", "depois": "9"}
+                        .get(g, "1" + g)):
+        grupo = grupos_navios[chave]
+        if chave == "atraso":
+            titulo = "Past their time, not yet recorded as moved"
+        elif chave == "depois":
+            titulo = "After the forecast ends"
+        else:
+            dia_g = datetime.fromisoformat(chave)
+            titulo = f"{DIAS_SEMANA_ABREV[dia_g.weekday()]} {dia_g.day}"
+        n_nogo = sum(1 for nv in grupo if nv["estado_n"] == 2)
+        extra = f", {n_nogo} NO-GO" if n_nogo else ""
+        # abre só o primeiro dia: com dezenas de navios a página fica enorme
+        abrir = not aberto and chave not in ("atraso", "depois")
+        aberto = aberto or abrir
+        linhas_g = [_linha_navio(nv) for nv in grupo]
+        if len(linhas_g) > MAX_NAVIOS_ABERTOS + 3:
+            resto = linhas_g[MAX_NAVIOS_ABERTOS:]
+            linhas_g[MAX_NAVIOS_ABERTOS:] = [
+                f"<details class='dia-navios'><summary>Show {len(resto)} more"
+                f"</summary>{''.join(resto)}</details>"]
+        blocos_navios.append(
+            f"<details class='dia-navios'{' open' if abrir else ''}>"
+            f"<summary>{e(titulo)} <span>{len(grupo)} "
+            f"vessel{'s' if len(grupo) != 1 else ''}{extra}</span></summary>"
+            f"{''.join(linhas_g)}</details>")
+    if not blocos_navios:
+        blocos_navios = ["<p class='vazio'>No vessels in the port-call data "
+                         "for this period.</p>"]
+    nota_ukc = ""
+    if navios_avaliados and porto.get("profundidade_zh") is None:
+        nota_ukc = ("<p class='vazio'>Under-keel clearance is not assessed here "
+                    "(no reference depth for this port), so no vessel is rated "
+                    "better than conditional GO.</p>")
 
     # --- chips de filtro por estado (JS liga-os aos data-estado acima) -----
     chips_filtro_html = ""
     if navios_avaliados:
         defs = [("todos", "All", len(navios_avaliados)),
                 ("verde", "GO", contagens["verde"]),
-                ("ambar", "conditional GO", contagens["ambar"]),
+                ("ambar", "Conditional", contagens["ambar"]),
                 ("vermelho", "NO-GO", contagens["vermelho"]),
                 ("none", "Not assessed", contagens["none"])]
         partes = []
         for chave, rot, n_c in defs:
+            if not n_c:
+                continue
             pressed = "true" if chave == "todos" else "false"
             partes.append(f"<button type='button' class='chip-filtro' "
                           f"data-filtro='{chave}' aria-pressed='{pressed}'>"
@@ -1987,13 +2188,12 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
             continue
         primeiro = grupo[0]
         seta = "▼" if primeiro["sentido"] == "entrada" else "▲"
-        cor_m = COR.get(primeiro["estado_n"], "#5C6E7C")
         extra = f"+{len(grupo) - 1}" if len(grupo) > 1 else ""
         nomes = ", ".join(g["nome"] for g in grupo)
         aria_m = f"{nomes} — {previsao[i]['tempo'][11:13]}h"
         marcadores.append(
             f"<button type='button' class='nm-slot nm-marca' "
-            f"style='color:{cor_m}' data-alvo='{primeiro['id']}' "
+            f"data-alvo='{primeiro['id']}' "
             f"aria-label=\"{e(aria_m)}\">{seta}<sup>{extra}</sup></button>")
 
     # --- regras em vigor ----------------------------------------------------
@@ -2012,32 +2212,54 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
                 f"<td>{badge}{nota}</td></tr>")
 
     linhas_regras = "".join(_linha_regra(r) for r in regras.get("regra", []))
+    n_regras = len(regras.get("regra", []))
+    n_ph = sum(r["fonte"].startswith("PLACEHOLDER") for r in regras.get("regra", []))
+    nota_ph = (f"{n_ph} of {n_regras} limits are placeholders, not validated "
+               "by a pilot." if n_ph else "")
     notas = "".join(f"<li>{e(x)}</li>" for x in
                     regras.get("notas_regulamentares", {}).get("itens", []))
 
     # --- curva de maré + sparklines de vento/mar, alinhadas à timeline -----
-    svg_mare = gerar_svg_mare(previsao)
-    svg_vento = gerar_svg_serie(previsao, "vento_kn", "vento", altura=48,
-                                extra_campo="rajada_kn")
-    svg_ondas = gerar_svg_serie(previsao, "onda_altura", "onda", altura=48)
-    def _amplitude(*campos):
-        vals = [h[c] for h in previsao for c in campos if h.get(c) is not None]
-        return f"{min(vals):g} to {max(vals):g}" if vals else ""
+    def _limites(parametro):
+        """Os limiares mais apertados do parâmetro, para desenhar no gráfico;
+        o vermelho só entra se o âmbar for atingido (senão achata a curva)."""
+        rs = [r for r in regras.get("regra", [])
+              if r["parametro"] == parametro and "dir_min" not in r]
+        vals = [h[parametro] for h in previsao if h.get(parametro) is not None]
+        if not rs or not vals:
+            return (), ""
+        ambar = min(r["ambar"] for r in rs)
+        vermelho = min(r["vermelho"] for r in rs)
+        lim = [(ambar, "lim-a", "")]
+        txt = f"limits {ambar:g} and {vermelho:g}"
+        if max(vals) >= ambar:
+            lim.append((vermelho, "lim-v", ""))
+        return lim, txt
+
+    svg_mare = gerar_svg_mare(previsao, regras)
+    lim_raj, txt_raj = _limites("rajada_kn")
+    svg_vento = gerar_svg_serie(previsao, "rajada_kn", "vento", altura=84,
+                                extra_campo="vento_kn", limites=lim_raj,
+                                maximo_diario=True)
+    lim_onda, txt_onda = _limites("onda_altura")
+    svg_ondas = gerar_svg_serie(previsao, "onda_altura", "onda", altura=84,
+                                limites=lim_onda, maximo_diario=True)
 
     def _faixa(rotulo, svg):
         return (f"<div class='faixa'><span class='faixa-rotulo'>{e(rotulo)}"
                 f"</span>{svg}</div>" if svg else "")
 
     faixa_mare = _faixa("Sea level, metres from mean sea level", svg_mare)
-    faixa_vento = _faixa("Wind and gusts (dashed), "
-                         f"{_amplitude('vento_kn', 'rajada_kn')} kn", svg_vento)
-    faixa_ondas = _faixa(f"Wave height, {_amplitude('onda_altura')} m", svg_ondas)
+    faixa_vento = _faixa("Wind gusts, knots" + (f", {txt_raj}" if txt_raj else "")
+                         + " (thin line: mean wind)", svg_vento)
+    faixa_ondas = _faixa("Total wave height, metres"
+                         + (f", {txt_onda}" if txt_onda else ""), svg_ondas)
 
     # --- tabela de próximas marés (PM/BM, nível modelado) -------------------
     linhas_mares = "".join(
         f"<tr><td>{e(es['tempo'][8:10])}/{e(es['tempo'][5:7])} "
         f"{e(es['tempo'][11:13])}h</td><td>{ESTOFA_ROTULO.get(es['tipo'], es['tipo'])} "
-        f"{previsao[es['indice']]['nivel_mar']:+.1f} m</td></tr>"
+        f"{round(previsao[es['indice']]['nivel_mar'], 1) + 0.0:+.1f} m</td></tr>"
         for es in estofas_globais)
     seccao_mares = ""
     if linhas_mares:
@@ -2055,112 +2277,59 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
     if erros_apl:
         hm = agora.split(" ")[-1]
         aviso_apl = (f"<div class='aviso-apl' role='note'>⚠ {fonte_escalas} data "
-                    f"unavailable this run ({e(hm)}): partial panel "
-                    f"({e('; '.join(erros_apl))}).</div>")
+                    f"unavailable in this update ({e(hm)}): some vessel lists "
+                    f"below may be incomplete.</div>")
 
     # --- em porto agora ----------------------------------------------------
     em_porto = filtrar_em_porto(
         apl.get("em_porto", {}).get("registos", []))
     linhas_porto = []
     for n in em_porto:
-        etd = n["etd"].strftime("%d/%m %H:%M") if n["etd"] else "—"
-        chips = [f"<span class='chip'>{e(x)}</span>"
-                for x in (n["tipo"], n["zona"]) if x]
-        chips_html = f"<div class='chips'>{''.join(chips)}</div>" if chips else ""
+        etd = (f"Sails {_fmt_dia_hora(n['etd'].strftime('%Y-%m-%dT%H:%M'))[:3]} "
+               f"{n['etd'].day}, {n['etd']:%H:%M}" if n["etd"]
+               else "No departure time")
+        sub = ", ".join(x for x in (TIPOS_APL_EN.get(n["tipo"], n["tipo"]),
+                                    n["zona"]) if x)
         linhas_porto.append(
-            f"<div class='navio'><span class='farol' "
-            f"style='background:#5C6E7C' aria-hidden='true'></span>"
-            f"<div class='navio-corpo'>"
-            f"<div class='nnome-linha'><a class='nnome' "
+            f"<div class='nav-linha'><a class='nnome' "
             f"href=\"{e(link_marinetraffic(n['nome'], n.get('imo')))}\" "
-            f"target='_blank' rel='noopener'>{e(n['nome'])}"
-            f"</a></div>{chips_html}"
-            f"<div class='nmeta'>Expected ETD: {etd}</div></div></div>")
-    seccao_porto = ("".join(linhas_porto) or
-                    "<p class='vazio'>No vessels in port in this capture.</p>")
+            f"target='_blank' rel='noopener'>{e(n['nome'])}</a>"
+            f"<span class='nestado'>{e(etd)}</span><small>{e(sub)}</small></div>")
+    seccao_porto = "".join(linhas_porto)
+    if len(linhas_porto) > 5:
+        seccao_porto = (f"<details><summary>Show all {len(linhas_porto)} vessels"
+                        f"</summary>{seccao_porto}</details>")
+    elif not linhas_porto:
+        seccao_porto = "<p class='vazio'>No vessels recorded in port.</p>"
 
-    # --- no estuário agora (AIS, aisstream.io) — degrada sem chave/erro ----
     limiar_loa = regras.get("dimensoes", {}).get("loa_atracacao_estofa")
-    if ais is None:
-        seccao_ais = ("<p class='vazio'>AIS inactive (no AISSTREAM_KEY "
-                     "configured).</p>")
-    elif ais.get("erro"):
-        # Mensagem calma e fixa para o utilizador público: o motivo técnico
-        # (ex.: "timed out") NÃO é interpolado aqui — só vai para o log do
-        # CI via os prints de main() (não tocar). Quem precisa do detalhe
-        # técnico vê o log do GitHub Actions.
-        seccao_ais = ("<div class='aviso-apl' role='note'>⚠ Live ship "
-                      "movements are temporarily unavailable — the "
-                      "external AIS data service isn't responding right "
-                      "now. Weather, sea-state and tide information "
-                      "does not depend on it.</div>")
-    else:
-        cartoes_ais = []
-        for nv_ais in ais["navios"]:
-            _, seta = cardeal_seta_rumo(nv_ais.get("cog"))
-            d, sog = nv_ais.get("distancia_mn"), nv_ais.get("sog")
-            dist_txt = (f"{d:.1f} NM off the entrance"
-                        if d is not None else "position unknown")
-            sog_txt = f"SOG {sog:.1f} kn {seta}" if sog is not None else ""
-            chips = []
-            if nv_ais.get("destino"):
-                chips.append(f"<span class='chip'>bound for {e(nv_ais['destino'])}</span>")
-            if nv_ais.get("loa") and nv_ais.get("boca"):
-                chips.append(f"<span class='chip'>{nv_ais['loa']:.0f}×"
-                             f"{nv_ais['boca']:.0f} m</span>")
-            if nv_ais.get("calado"):
-                chips.append(f"<span class='chip'>draught {nv_ais['calado']:g} m</span>")
-            chips_html_ais = (f"<div class='chips'>{''.join(chips)}</div>"
-                             if chips else "")
-            nota_loa = ""
-            if limiar_loa and nv_ais.get("loa") and nv_ais["loa"] > limiar_loa:
-                nota_loa = (f"<p class='nota-loa'>LOA >{limiar_loa:g} m — "
-                           "APL regulations require berthing at slack water "
-                           "(unconfirmed).</p>")
-            cartoes_ais.append(
-                f"<div class='navio'><span class='farol' "
-                f"style='background:#3B7EA1' aria-hidden='true'></span>"
-                f"<div class='navio-corpo'><div class='nnome-linha'>"
-                f"<a class='nnome' href=\"{e(link_marinetraffic(nv_ais['nome'], nv_ais.get('imo')))}\" "
-                f"target='_blank' rel='noopener'>{e(nv_ais['nome'])}</a></div>"
-                f"<div class='nmeta'>{e(dist_txt)}"
-                f"{' · ' + e(sog_txt) if sog_txt else ''}</div>"
-                f"{chips_html_ais}{nota_loa}</div></div>")
-        hhmm_ais = hora_porto(utc_offset_s, ais["quando"]).strftime("%H:%M")
-        cab_ais = (f"<p class='sub-ais'>AIS snapshot at {hhmm_ais}, "
-                  f"~{ais.get('segundos', 60)} s listening window.</p>")
-        seccao_ais = cab_ais + ("".join(cartoes_ais) or
-                                "<p class='vazio'>No AIS vessels captured "
-                                "in this listening window.</p>")
 
     # --- movimentos AIS (entrada/saída/em porto) — todos os portos com AIS -
-    # Mesma fonte que a secção acima, classificada por classificar_movimento
-    # (rumo instantâneo, snapshot, não tracking). Degrada com o mesmo padrão
-    # (ais is None / ais["erro"]) da secção "Live AIS snapshot".
+    # Classificados por classificar_movimento (rumo instantâneo, snapshot, não
+    # tracking). Sem chave (ais is None) ou com erro, degrada com uma nota.
     def _cartao_movimento(nv_ais: dict) -> str:
         _, seta = cardeal_seta_rumo(nv_ais.get("cog"))
         d, sog = nv_ais.get("distancia_mn"), nv_ais.get("sog")
         dist_txt = (f"{d:.1f} NM off the port"
                     if d is not None else "position unknown")
         sog_txt = f"SOG {sog:.1f} kn {seta}" if sog is not None else ""
-        chips = []
-        if nv_ais.get("destino"):
-            chips.append(f"<span class='chip'>bound for {e(nv_ais['destino'])}</span>")
-        if nv_ais.get("loa") and nv_ais.get("boca"):
-            chips.append(f"<span class='chip'>{nv_ais['loa']:.0f}×"
-                         f"{nv_ais['boca']:.0f} m</span>")
-        if nv_ais.get("calado"):
-            chips.append(f"<span class='chip'>draught {nv_ais['calado']:g} m</span>")
-        chips_html_mov = (f"<div class='chips'>{''.join(chips)}</div>"
-                          if chips else "")
-        return (f"<div class='navio'><span class='farol' "
-                f"style='background:#3B7EA1' aria-hidden='true'></span>"
-                f"<div class='navio-corpo'><div class='nnome-linha'>"
-                f"<a class='nnome' href=\"{e(link_marinetraffic(nv_ais['nome'], nv_ais.get('imo')))}\" "
-                f"target='_blank' rel='noopener'>{e(nv_ais['nome'])}</a></div>"
-                f"<div class='nmeta'>{e(dist_txt)}"
-                f"{' · ' + e(sog_txt) if sog_txt else ''}</div>"
-                f"{chips_html_mov}</div></div>")
+        dados = [f"bound for {nv_ais['destino']}" if nv_ais.get("destino") else "",
+                 f"{nv_ais['loa']:.0f}×{nv_ais['boca']:.0f} m"
+                 if nv_ais.get("loa") and nv_ais.get("boca") else "",
+                 f"draught {nv_ais['calado']:g} m" if nv_ais.get("calado") else ""]
+        sub = ", ".join(x for x in [dist_txt] + dados if x)
+        nota_loa = ""
+        # regra da APL: só em Lisboa
+        if (tem_apl and limiar_loa and nv_ais.get("loa")
+                and nv_ais["loa"] > limiar_loa):
+            nota_loa = (f"<p class='nota-loa'>LOA >{limiar_loa:g} m — "
+                        "APL regulations require berthing at slack water "
+                        "(unconfirmed).</p>")
+        return (f"<div class='nav-linha'><a class='nnome' "
+                f"href=\"{e(link_marinetraffic(nv_ais['nome'], nv_ais.get('imo')))}\" "
+                f"target='_blank' rel='noopener'>{e(nv_ais['nome'])}</a>"
+                f"<span class='nestado'>{e(sog_txt)}</span>"
+                f"<small>{e(sub)}</small>{nota_loa}</div>")
 
     def _bloco_movimento(titulo: str, lista: list[dict],
                          recolhido: bool = False) -> str:
@@ -2173,11 +2342,11 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
         return f"<h3 class='mov-subtitulo'>{e(titulo)} ({len(lista)})</h3>{corpo}"
 
     if ais is None:
-        seccao_movimentos = ("<p class='vazio'>AIS inactive (no AISSTREAM_KEY "
-                             "configured).</p>")
+        seccao_movimentos = ("<p class='vazio'>Live vessel positions are not "
+                             "available in this update.</p>")
     elif ais.get("erro"):
-        # Mesma mensagem fixa da secção "Live AIS snapshot" acima — sem o
-        # motivo técnico (só no log do CI via main(), não tocar).
+        # Mensagem calma e fixa: o motivo técnico (ex.: "timed out") só vai
+        # para o log do CI, via os prints de main().
         seccao_movimentos = ("<div class='aviso-apl' role='note'>⚠ Live ship "
                              "movements are temporarily unavailable — the "
                              "external AIS data service isn't responding "
@@ -2215,19 +2384,15 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
             "window.</p>")
         seccao_movimentos = cab_mov + corpo_mov
 
-    partes_resumo = []
+    resumo_html = ""
     if resumo_estado:
-        partes_resumo.append(
-            f"<p>Now in {e(porto['nome'])}</p>"
-            f"<p id='resumo-estado' class='estado-grande'>{e(resumo_estado)}</p>"
-            f"<p id='resumo-motivo'>{e(resumo_motivo)}</p>")
-    if janelas_txt:
-        linhas = "".join(f"<span>{e(f)}</span>" for f in janelas_txt)
-        partes_resumo.append(f"<p class='janelas'>{linhas}</p>")
-    resumo_html = (f"<div id='resumo-agora' class='resumo-agora' "
-                   f"data-estado='{estado_css}'><div class='dentro'>"
-                   f"{''.join(partes_resumo)}</div></div>"
-                   if partes_resumo else "")
+        janela_a = " ".join(frases_janela(previsao, estados, idx_agora))
+        resumo_html = f"""<div id="resumo-agora" class="resumo-agora" data-estado="{estado_css}"><div class="dentro">
+<p>Now in {e(porto['nome'])}</p>
+<p id="resumo-estado" class="estado-grande">{e(resumo_estado)}</p>
+<p id="resumo-motivo">{e(resumo_motivo)}</p>
+<p id="resumo-janelas" class="janelas">{e(janela_a)}</p>
+</div></div>"""
 
     # --- cabeçalho dos dias, por cima da timeline ---------------------------
     grupos_dia: dict[str, int] = {}
@@ -2246,22 +2411,15 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
     if tem_escalas:
         seccoes_apl = f"""
 <section aria-labelledby="nav-titulo" data-perecivel>
- <h2 id="nav-titulo">Vessels ({fonte_escalas} ETA/ETD) in the forecast window</h2>
+ <h2 id="nav-titulo">Vessels ({fonte_escalas} ETA/ETD)</h2>
+ {nota_ukc}
  {chips_filtro_html}
- {''.join(cartoes)}
+ {''.join(blocos_navios)}
 </section>
 
 <section aria-labelledby="porto-titulo" data-perecivel>
  <h2 id="porto-titulo">In port now ({len(em_porto)})</h2>
  {seccao_porto}
-</section>
-"""
-    seccao_ais_html = ""
-    if tem_ais_legado:
-        seccao_ais_html = f"""
-<section aria-labelledby="ais-titulo" data-perecivel>
- <h2 id="ais-titulo">Live AIS snapshot</h2>
- {seccao_ais}
 </section>
 """
     seccao_mov_html = ""
@@ -2279,7 +2437,7 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
 <html lang="en"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="900">
+<noscript><meta http-equiv="refresh" content="900"></noscript>
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#0B3350" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0B3350" media="(prefers-color-scheme: dark)">
@@ -2293,7 +2451,7 @@ def gerar_html_porto(porto, previsao, avaliacoes, navios, apl, regras,
 <header><div class="dentro">
  <div class="sub"><a href="../index.html">← All ports</a></div>
  <h1>{e(nome_pagina)}</h1>
- <div class="sub">Updated at {agora} ({rot_fuso}) · Open-Meteo Marine{' + ' + fonte_escalas if tem_escalas else ''}</div>
+ <div class="sub">Updated at {agora} ({rot_fuso}) <span id="idade"></span></div>
 </div></header>
 {HTML_AVISO_ANTIGO}
 <div class="aviso" role="note"><div class="dentro">⚠ Informal planning aid — NOT an operational tool.
@@ -2305,44 +2463,47 @@ any specific port.</div></div>
 {resumo_html}
 <main aria-label="Port approach windows panel" style="--passo:{PASSO_HORA}px">
 <section aria-labelledby="tl-titulo">
- <h2 id="tl-titulo">Next {len(celulas)} hours</h2>
+ <div class="titulo-linha"><h2 id="tl-titulo">Hour by hour</h2>
+ <button type="button" id="ir-agora" hidden>Back to now</button></div>
  <div class="scroll grafico">
   <div class="dias" aria-hidden="true">{dias_html}</div>
-  <div class="marcadores-navios"{'' if por_indice else " aria-hidden='true'"}>{''.join(marcadores)}</div>
-  <div class="timeline">{''.join(celulas)}</div>
+  {f'<div class="marcadores-navios">{"".join(marcadores)}</div>' if por_indice else ''}
+  <div class="timeline" role="group" aria-label="Hours, use the arrow keys">{''.join(celulas)}</div>
   {faixa_mare}
   {faixa_vento}
   {faixa_ondas}
  </div>
  <div id="detalhe" aria-live="polite" hidden></div>
  <div class="legenda">
-  <div>Tap a cell or use the keyboard to see hourly details.</div>
+  <div>Tap an hour to see its conditions.</div>
   <div>
    <span class="legenda-item"><span class="dot" style="background:{COR[0]}"></span>GO</span>
-   <span class="legenda-item"><span class="dot" style="background:{COR[1]}"></span>conditional GO (~)</span>
+   <span class="legenda-item"><span class="dot" style="background:{COR[1]}"></span>Conditional GO (~)</span>
    <span class="legenda-item"><span class="dot" style="background:{COR[2]}"></span>NO-GO (▲)</span>
-   <span class="legenda-item"><span class="dot" style="background:{COR[SEM_DADOS]}"></span>insufficient data (?)</span>
-   <span class="legenda-item">dark hour = night</span>
-   <span class="legenda-item">HW/LW = slack water (high/low water)</span>
-   <span class="legenda-item">▼ arrival · ▲ departure (vessel marker)</span>
+   <span class="legenda-item"><span class="dot" style="background:{COR[SEM_DADOS]}"></span>Insufficient data (?)</span>
+   <span class="legenda-item">Dark hour: night</span>
+   <span class="legenda-item">HW/LW: modelled high/low water</span>
+   {'<span class="legenda-item">▼ arrival, ▲ departure</span>' if por_indice else ''}
   </div>
  </div>
  {seccao_mares}
 </section>
-{seccoes_apl}{seccao_ais_html}{seccao_mov_html}
+{seccoes_apl}{seccao_mov_html}
 <section aria-labelledby="regras-titulo">
  <h2 id="regras-titulo">Rules in force</h2>
+ <p class="nota-ph">{e(nota_ph)}</p>
+ <details><summary>Show the {len(regras.get('regra', []))} limits and their sources</summary>
  <div class="scroll">
  <table class="regras"><thead><tr><th>Rule</th><th>Amber</th><th>Red</th>
  <th>Source</th></tr></thead>
  <tbody>{linhas_regras}</tbody></table>
- </div>
+ </div></details>
  {f'<ul>{notas}</ul>' if notas else ''}
 </section>
 </main>
 
-<footer>All times are local port time. Sea level: Open-Meteo model (not an
-official tide table).{' APL data © Administração do Porto de Lisboa.' if tem_apl else ''}{credito_dt}
+<footer>All times are local port time. Weather, sea and sea level: Open-Meteo
+model (not an official tide table).{' APL data © Administração do Porto de Lisboa.' if tem_apl else ''}{credito_dt}
 Personal project, open source.</footer>
 {JS_ATUALIDADE}
 {JS_PAINEL}
@@ -2359,120 +2520,95 @@ PAISES = {"PT": "Portugal", "ES": "Spain", "FR": "France", "BE": "Belgium",
           "HR": "Croatia", "RO": "Romania", "BG": "Bulgaria"}
 
 
-def _tira_estados(estados: list[int], antes: int = 0,
-                  total: int | None = None) -> str:
-    """Faixa horizontal com o estado de cada hora prevista (um gradiente CSS
-    de cortes secos; horas iguais seguidas fundem-se num só troço). `antes` e
-    `total` (horas) situam-na no eixo comum da landing: perto da meia-noite os
-    portos começam em dias locais diferentes."""
-    if not estados:
-        return ""
-    n, cortes, ini = len(estados), [], 0
-    total = total or n
-    if antes:
-        cortes.append(f"transparent 0% {antes / total:.2%}")
-    for i in range(1, n + 1):
-        if i == n or estados[i] != estados[ini]:
-            cortes.append(f"{COR[estados[ini]]} {(antes + ini) / total:.2%} "
-                          f"{(antes + i) / total:.2%}")
-            ini = i
-    if antes + n < total:
-        cortes.append(f"transparent {(antes + n) / total:.2%} 100%")
-    return (f"<span class='tira' aria-hidden='true' style='background:"
-            f"linear-gradient(90deg,{','.join(cortes)})'></span>")
+# Horas mostradas nas faixas da landing, a contar de agora. Relativo à hora
+# atual (e não ao dia) porque os portos estão em fusos diferentes.
+HORAS_TIRA = 48
 
 
-def gerar_html_landing(resultados, regras) -> str:
-    """Landing page (index.html): um cartão por porto, agrupado por país,
-    com o estado da hora corrente e a próxima janela verde. `resultados` é
-    a lista de dicts {"porto", "estado_atual", "proxima_verde", "erro"}
-    produzida pelo loop do main — com erro preenchido, o cartão degrada
-    para "no data this run" (cinzento), nunca esconde o porto."""
+def _tira_estados(estados: list[int], i: int) -> str:
+    """Fundo CSS com o estado de cada hora, da hora de índice `i` até
+    HORAS_TIRA depois (horas iguais seguidas fundem-se num só troço; além da
+    previsão fica vazio). O JS da landing repete-a para a hora atual."""
+    horas = estados[max(i, 0):max(i, 0) + HORAS_TIRA] if i < len(estados) else []
+    cortes, ini = [], 0
+    for k in range(1, len(horas) + 1):
+        if k == len(horas) or horas[k] != horas[ini]:
+            cortes.append(f"{COR[horas[ini]]} {ini / HORAS_TIRA:.2%} "
+                          f"{k / HORAS_TIRA:.2%}")
+            ini = k
+    if len(horas) < HORAS_TIRA:
+        cortes.append(f"transparent {len(horas) / HORAS_TIRA:.2%} 100%")
+    return f"linear-gradient(90deg,{','.join(cortes)})"
+
+
+# Ordem da landing: o que exige atenção primeiro.
+ORDEM_ESTADO = {2: 0, 1: 1, SEM_DADOS: 2, 0: 3}
+
+
+def gerar_html_landing(resultados, regras, instante=None) -> str:
+    """Landing page (index.html): uma linha por porto com o estado da hora
+    corrente, a causa, o que muda a seguir e a faixa das próximas horas.
+    `resultados` vem do loop do main: {"porto", "erro", "estados", "causas",
+    "inicio", "offset_s"} — com erro preenchido, a linha degrada para "No
+    data", nunca esconde o porto. `instante`: a hora a usar (testes)."""
     e = html.escape
-    agora_utc = datetime.now(timezone.utc).strftime("%d/%m/%Y %H:%M")
-
-    por_pais: dict[str, list] = {}
-    for r in resultados:
-        por_pais.setdefault(r["porto"]["pais"], []).append(r)
+    agora_utc = hora_porto(0, instante).strftime("%d/%m/%Y %H:%M")
+    nomes = [r.get("curto") or r["descricao"] for r in regras.get("regra", [])]
 
     contagens = {i: 0 for i in range(4)}
-
-    # eixo comum das tiras: do primeiro ao último dia local de qualquer porto
-    com_dados = [(datetime.fromisoformat(r["inicio"]), len(r["estados"]))
-                 for r in resultados if r.get("inicio") and r.get("estados")]
-    dia0, total_h, eixo = None, 0, ""
-    if com_dados:
-        dia0 = min(i for i, _ in com_dados).replace(hour=0)
-        fim = max(i + timedelta(hours=n) for i, n in com_dados)
-        n_dias = -((dia0 - fim) // timedelta(days=1))
-        total_h = n_dias * 24
-        eixo = (f"<div class='eixo' style='--dias:{n_dias}' aria-hidden='true'>"
-                + "".join(f"<span>{DIAS_SEMANA_ABREV[d.weekday()]} {d.day}</span>"
-                          for d in (dia0 + timedelta(days=k)
-                                    for k in range(n_dias))) + "</div>")
-    seccoes = []
-    for pais in sorted(por_pais, key=lambda p: PAISES.get(p, p)):
-        nome_pais = PAISES.get(pais, pais)
-        bandeira_pais = por_pais[pais][0]["porto"]["bandeira"]
-        cartoes = []
-        for r in por_pais[pais]:
-            porto = r["porto"]
-            cor = COR.get(r["estado_atual"], "#5C6E7C")
-            if r["erro"] is not None:
-                estado_txt = "No data in this update"
-            elif r["estado_atual"] == SEM_DADOS:
-                estado_txt = "Insufficient data"
-                if r["proxima_verde"]:
-                    estado_txt += f", GO from {r['proxima_verde']}"
-            elif r["proxima_verde"] == "now":
-                estado_txt = "GO now"
-            elif r["proxima_verde"]:
-                estado_txt = f"GO from {r['proxima_verde']}"
-            else:
-                estado_txt = "No GO in forecast"
-            filtro = f"{porto['nome']} {nome_pais}".lower()
-            est_num = r["estado_atual"] if r["erro"] is None else SEM_DADOS
-            contagens[est_num] += 1
-            antes = (int((datetime.fromisoformat(r["inicio"]) - dia0)
-                         / timedelta(hours=1)) if r.get("inicio") and dia0 else 0)
-            corpo = (
-                f"<span class='farol' style='background:{cor}' "
-                f"aria-hidden='true'></span>"
-                f"<span class='cartao-nome'>{e(porto['nome'])}</span>"
-                f"{_tira_estados(r.get('estados') or [], antes, total_h)}"
-                f"<span class='cartao-estado'>{e(estado_txt)}</span>")
-            if r["erro"] is not None:
-                # sem página gerada nesta corrida — não linkar (evita 404)
-                cartoes.append(
-                    f"<div class='cartao cartao-sem-dados' data-estado='{est_num}' "
-                    f"data-filtro=\"{e(filtro)}\">{corpo}</div>")
-            else:
-                # estados hora a hora: o browser recalcula o texto ao abrir
-                estados = "".join(str(s) for s in r.get("estados") or [])
-                dados = (f"data-estados='{estados}' data-inicio='{r['inicio']}' "
-                         f"data-antes='{antes}' data-total='{total_h}' "
-                         f"data-offset-s='{r.get('offset_s') or 0}' "
-                         if estados else "")
-                cartoes.append(
-                    f"<a class='cartao' href='ports/{porto['slug']}.html' {dados}"
-                    f"data-estado='{est_num}' "
-                    f"data-filtro=\"{e(filtro)}\">{corpo}</a>")
-        seccoes.append(
-            f"<section class='pais' data-pais=\"{e(nome_pais.lower())}\">"
-            f"<h2>{bandeira_pais} {e(nome_pais)}</h2>"
-            f"{''.join(cartoes)}</section>")
+    linhas = []
+    for r in resultados:
+        porto = r["porto"]
+        nome_pais = PAISES.get(porto["pais"], porto["pais"])
+        if r["erro"] is None:
+            inicio = datetime.fromisoformat(r["inicio"])
+            i = int((hora_porto(r.get("offset_s"), instante) - inicio)
+                    // timedelta(hours=1))
+            est, linha1, linha2 = texto_cartao(r["estados"], r["causas"], i,
+                                               inicio, nomes)
+            # sem dados por hora não há página nem recálculo no browser
+            causas = "".join("-" if c is None else "0123456789abcdefghijklmnop"[c]
+                             for c in r["causas"])
+            dados = (f"data-estados='{''.join(map(str, r['estados']))}' "
+                     f"data-causas='{causas}' data-inicio='{r['inicio']}' "
+                     f"data-offset-s='{r.get('offset_s') or 0}' ")
+            nome = (f"<a class='cartao-nome' href='ports/{porto['slug']}.html'>"
+                    f"{e(porto['nome'])}</a>")
+            tira = (f"<span class='tira' aria-hidden='true' style='background:"
+                    f"{_tira_estados(r['estados'], i)}'></span>")
+        else:
+            # sem página gerada nesta corrida — não linkar (evita 404)
+            est, linha1, linha2 = SEM_DADOS, "No data", "Not in this update"
+            dados = tira = ""
+            nome = f"<span class='cartao-nome'>{e(porto['nome'])}</span>"
+        contagens[est] += 1
+        cls = "cartao" if r["erro"] is None else "cartao cartao-sem-dados"
+        linhas.append((ORDEM_ESTADO[est], porto["nome"], (
+            f"<li class='{cls}' data-slug='{porto['slug']}' data-estado='{est}' "
+            f"data-nome=\"{e(porto['nome'])}\" {dados}"
+            f"data-filtro=\"{e((porto['nome'] + ' ' + nome_pais).lower())}\">"
+            f"<span class='farol' style='background:{COR[est]}' "
+            f"aria-hidden='true'></span>{nome}"
+            f"<span class='cartao-estado'>{e(linha1)}</span>"
+            f"<button type='button' class='fixar' aria-pressed='false' "
+            f"aria-label=\"Keep {e(porto['nome'])} at the top\">☆</button>"
+            f"<span class='cartao-pais'>{porto['bandeira']} {e(nome_pais)}</span>"
+            f"<span class='cartao-prox'>{e(linha2)}</span>{tira}</li>")))
+    linhas.sort(key=lambda x: x[:2])
 
     botoes = "".join(
         f"<button type='button' data-e='{i}' aria-pressed='false' "
         f"style='--c:{COR[i]}'><b>{contagens[i]}</b>{rot}</button>"
         for i, rot in ((0, "GO now"), (1, "Conditional"), (2, "NO-GO"),
                        (SEM_DADOS, "No data")))
+    marcas = "".join(f"<span>{'Now' if k == 0 else f'+{k} h'}</span>"
+                     for k in range(0, HORAS_TIRA, HORAS_TIRA // 4))
 
     return f"""<!DOCTYPE html>
 <html lang="en"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="900">
+<noscript><meta http-equiv="refresh" content="900"></noscript>
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#0B3350" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0B3350" media="(prefers-color-scheme: dark)">
@@ -2485,7 +2621,7 @@ def gerar_html_landing(resultados, regras) -> str:
 <body {_attrs_atualidade(regras)}>
 <header><div class="dentro">
  <h1>Port Approach Windows — Europe</h1>
- <div class="sub">Updated at {agora_utc} UTC</div>
+ <div class="sub">Updated at {agora_utc} UTC <span id="idade"></span></div>
 </div></header>
 {HTML_AVISO_ANTIGO}
 <div class="aviso" role="note"><div class="dentro">⚠ Informal planning aid — NOT an operational tool.
@@ -2494,88 +2630,159 @@ local regulations. All thresholds are generic placeholders, not validated for
 any specific port.</div></div>
 <div class="contagens" role="group" aria-label="Show ports by status">{botoes}</div>
 <main>
+<div class="barra">
 <input id="filtro" type="search" placeholder="Find a port or country"
  aria-label="Find a port or country">
-{eixo}
-{''.join(seccoes)}
+<div class="ordem" role="group" aria-label="Sort ports"><span>Sort by</span><button
+ type="button" data-o="estado" aria-pressed="true">Status</button><button
+ type="button" data-o="nome" aria-pressed="false">Name</button></div>
+</div>
+<div class="eixo" aria-hidden="true">{marcas}</div>
+<ul id="portos">
+{''.join(x[2] for x in linhas)}
+</ul>
 <p id="nenhum" class="nenhum" hidden>No ports match. Clear the search or tap the
 selected status again.</p>
 </main>
-<footer>Strips show each port's hourly status in its own local time; the marker
-is now. Each port links to its detailed 72-hour panel (local port time).
-Sea level: Open-Meteo model (not an official tide table).
+<footer>Strips show the next {HORAS_TIRA} hours. Times are local to each port. Tap ☆ to
+keep a port at the top on this device. Weather, sea and sea level: Open-Meteo
+model (not an official tide table).
 Personal project, open source.</footer>
 {JS_ATUALIDADE}
 <script>
 (function () {{
-  // o texto dos cartões foi escrito na geração; recalcula-o para a hora
-  // atual de cada porto (mesma lógica de resumo_landing)
+  // o estado foi escrito na geração; recalcula-o para a hora atual de cada
+  // porto (mesma lógica de texto_cartao e _tira_estados)
   var CORES = {json.dumps([COR[i] for i in range(4)])};
+  var CAUSAS = {json.dumps(nomes)};
+  var ORDEM = {json.dumps([ORDEM_ESTADO[i] for i in range(4)])};
+  var ROT = ['GO', 'Conditional', 'NO-GO', 'No data'];
   var DIAS = {json.dumps(["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"])};
+  var HORAS = {HORAS_TIRA};
+  function lista(sel) {{
+    return Array.prototype.slice.call(document.querySelectorAll(sel));
+  }}
+  // preferências só deste browser; sem armazenamento, a página funciona igual
+  function ler(arm, chave, defeito) {{
+    try {{ return JSON.parse(window[arm].getItem(chave)) || defeito; }}
+    catch (x) {{ return defeito; }}
+  }}
+  function gravar(arm, chave, v) {{
+    try {{ window[arm].setItem(chave, JSON.stringify(v)); }} catch (x) {{ }}
+  }}
+  var cartoes = lista('.cartao'), botoes = lista('.contagens button');
+  var ordens = lista('.ordem button');
+  var campo = document.getElementById('filtro');
+  var ul = document.getElementById('portos');
+  var fixos = ler('localStorage', 'portos-fixos', []);
+  var vista = ler('sessionStorage', 'vista', {{ e: null, o: 'estado', q: '' }});
+  campo.value = vista.q;
+
   function atualizar() {{
     if (document.body.classList.contains('desatualizado')) {{ return; }}
-    Array.prototype.slice.call(document.querySelectorAll('[data-estados]'))
-      .forEach(function (c) {{
-        var s = c.dataset.estados;
-        var ini = Date.parse(c.dataset.inicio + ':00Z');
-        var i = Math.floor((Date.now() + Number(c.dataset.offsetS) * 1000 - ini)
-                           / 3600000);
-        var est = i >= 0 && i < s.length ? Number(s[i]) : 3;
-        var prox = s.indexOf('0', Math.max(i, 0));
-        var janela = '';
-        if (prox !== -1) {{
-          var d = new Date(ini + prox * 3600000);
-          janela = 'GO from ' + DIAS[d.getUTCDay()] + ' ' +
-                   String(d.getUTCHours()).padStart(2, '0') + ':00';
+    lista('[data-estados]').forEach(function (c) {{
+      var s = c.dataset.estados;
+      var ini = Date.parse(c.dataset.inicio + ':00Z');
+      var i = Math.floor((Date.now() + Number(c.dataset.offsetS) * 1000 - ini)
+                         / 3600000);
+      var est = 3, l1 = 'No data', l2 = 'No forecast for this hour';
+      var cortes = [], k, j;
+      if (i >= 0 && i < s.length) {{
+        est = Number(s[i]);
+        var causa = c.dataset.causas[i];
+        l1 = ROT[est] + (causa === '-' ? '' : ': ' + CAUSAS[parseInt(causa, 36)]);
+        for (j = i; j < s.length && (s[j] !== '0') !== (est === 0); j++) {{ }}
+        if (j === s.length) {{
+          l2 = est === 0 ? 'to the end of the forecast' : 'No GO in the forecast';
+        }} else {{
+          var d = new Date(ini + j * 3600000);
+          l2 = (est === 0 ? 'until ' : 'GO from ') + DIAS[d.getUTCDay()] + ' ' +
+               String(d.getUTCHours()).padStart(2, '0') + ':00';
         }}
-        var txt = est === 0 ? 'GO now'
-          : est === 3 ? 'Insufficient data' + (janela && ', ' + janela)
-          : janela || 'No GO in forecast';
-        c.dataset.estado = est;
-        c.querySelector('.tira').style.setProperty('--agora',
-          Math.min(100, Math.max(0, (i + Number(c.dataset.antes)) /
-                                    Number(c.dataset.total) * 100)) + '%');
-        c.querySelector('.cartao-estado').textContent = txt;
-        c.querySelector('.farol').style.background = CORES[est];
-      }});
+        var h = s.slice(i, i + HORAS), a = 0;
+        for (k = 1; k <= h.length; k++) {{
+          if (k === h.length || h[k] !== h[a]) {{
+            cortes.push(CORES[h[a]] + ' ' + a / HORAS * 100 + '% ' +
+                        k / HORAS * 100 + '%');
+            a = k;
+          }}
+        }}
+        if (h.length < HORAS) {{
+          cortes.push('transparent ' + h.length / HORAS * 100 + '% 100%');
+        }}
+      }}
+      c.dataset.estado = est;
+      c.querySelector('.tira').style.background = cortes.length
+        ? 'linear-gradient(90deg,' + cortes.join(',') + ')' : 'none';
+      c.querySelector('.cartao-estado').textContent = l1;
+      c.querySelector('.cartao-prox').textContent = l2;
+      c.querySelector('.farol').style.background = CORES[est];
+    }});
     botoes.forEach(function (b) {{
-      b.querySelector('b').textContent = document.querySelectorAll(
+      b.querySelector('b').textContent = lista(
         '.cartao[data-estado="' + b.dataset.e + '"]').length;
     }});
-    filtrar();
   }}
-  var botoes = Array.prototype.slice.call(
-    document.querySelectorAll('.contagens button'));
-  var escolhido = null;
-  var campo = document.getElementById('filtro');
-  var cartoes = Array.prototype.slice.call(document.querySelectorAll('.cartao'));
-  var paises = Array.prototype.slice.call(document.querySelectorAll('section.pais'));
-  function filtrar() {{
-    var q = campo.value.trim().toLowerCase();
+  function mostrar() {{
+    var q = campo.value.trim().toLowerCase(), n = 0;
     cartoes.forEach(function (c) {{
-      c.classList.toggle('hide',
-        (q !== '' && c.dataset.filtro.indexOf(q) === -1) ||
-        (escolhido !== null && c.dataset.estado !== escolhido));
+      var fora = (q !== '' && c.dataset.filtro.indexOf(q) === -1) ||
+                 (vista.e !== null && c.dataset.estado !== vista.e);
+      c.classList.toggle('hide', fora);
+      if (!fora) {{ n++; }}
+      var b = c.querySelector('.fixar');
+      var fixo = fixos.indexOf(c.dataset.slug) !== -1;
+      b.setAttribute('aria-pressed', String(fixo));
+      b.textContent = fixo ? '★' : '☆';
     }});
-    paises.forEach(function (s) {{
-      var visiveis = s.querySelectorAll('.cartao:not(.hide)').length;
-      s.style.display = visiveis ? '' : 'none';
+    botoes.forEach(function (b) {{
+      b.setAttribute('aria-pressed', String(b.dataset.e === vista.e));
     }});
-    document.getElementById('nenhum').hidden =
-      document.querySelectorAll('.cartao:not(.hide)').length > 0;
+    ordens.forEach(function (b) {{
+      b.setAttribute('aria-pressed', String(b.dataset.o === vista.o));
+    }});
+    document.getElementById('nenhum').hidden = n > 0;
+    vista.q = campo.value;
+    gravar('sessionStorage', 'vista', vista);
   }}
-  campo.addEventListener('input', filtrar);
+  function ordenar() {{
+    function peso(c) {{
+      return (fixos.indexOf(c.dataset.slug) !== -1 ? 0 : 10) +
+             (vista.o === 'estado' ? ORDEM[c.dataset.estado] : 0);
+    }}
+    cartoes.sort(function (a, b) {{
+      return peso(a) - peso(b) || a.dataset.nome.localeCompare(b.dataset.nome, 'en');
+    }}).forEach(function (c) {{ ul.appendChild(c); }});
+  }}
+  campo.addEventListener('input', mostrar);
   botoes.forEach(function (b) {{
     b.addEventListener('click', function () {{
-      escolhido = escolhido === b.dataset.e ? null : b.dataset.e;
-      botoes.forEach(function (x) {{
-        x.setAttribute('aria-pressed', String(x.dataset.e === escolhido));
-      }});
-      filtrar();
+      vista.e = vista.e === b.dataset.e ? null : b.dataset.e;
+      mostrar();
+    }});
+  }});
+  ordens.forEach(function (b) {{
+    b.addEventListener('click', function () {{
+      vista.o = b.dataset.o;
+      ordenar();
+      mostrar();
+    }});
+  }});
+  cartoes.forEach(function (c) {{
+    c.querySelector('.fixar').addEventListener('click', function (ev) {{
+      var k = fixos.indexOf(c.dataset.slug);
+      if (k === -1) {{ fixos.push(c.dataset.slug); }} else {{ fixos.splice(k, 1); }}
+      gravar('localStorage', 'portos-fixos', fixos);
+      ordenar();
+      mostrar();
+      ev.currentTarget.focus();
     }});
   }});
   atualizar();
-  setInterval(atualizar, 60000);
+  ordenar();
+  mostrar();
+  // sem reordenar: as linhas não fogem debaixo do dedo
+  setInterval(function () {{ atualizar(); mostrar(); }}, 60000);
 }})();
 </script>
 </body></html>"""
@@ -2686,21 +2893,18 @@ def main() -> None:
                                  utc_offset_s=offsets.get(slug)),
                 encoding="utf-8")
 
-            estado_atual, proxima_verde = resumo_landing(
-                previsao, avaliacoes, hora_porto(offsets.get(slug)))
-            resultados.append({"porto": porto, "estado_atual": estado_atual,
-                               "proxima_verde": proxima_verde, "erro": None,
+            resultados.append({"porto": porto, "erro": None,
                                "estados": [a[0] for a in avaliacoes],
+                               "causas": [causa_dominante(h, regras_p)
+                                          for h in previsao],
                                "inicio": previsao[0]["tempo"],
                                "offset_s": offsets.get(slug)})
-            print(f"[{slug}] OK — estado atual "
-                  f"{ESTADO_NOME[estado_atual]}")
+            print(f"[{slug}] OK")
         except Exception as exc:
             # degrada SÓ este porto: cartão "no data" na landing, corrida
             # continua para os restantes
             print(f"[{slug}] ERRO: {exc}")
-            resultados.append({"porto": porto, "estado_atual": None,
-                               "proxima_verde": None, "erro": str(exc)})
+            resultados.append({"porto": porto, "erro": str(exc)})
 
     if not any(r["erro"] is None for r in resultados):
         print("[ERRO] nenhum porto gerado com sucesso — landing não escrita")
