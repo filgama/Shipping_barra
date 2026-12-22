@@ -34,6 +34,10 @@ fonte = "PIANC/prática — validar critério local com piloto"
 # coincide necessariamente com a PM/BM do NÍVEL modelado, e o desfasamento
 # local (Barra Sul / bacias / cais) não está calibrado nesta app.
 janela_min = 45
+# Oscilação mínima do nível (m) para assinalar uma PM/BM. Em mares quase sem
+# maré (Báltico, Mediterrâneo) o modelo oscila centímetros, que não são marés.
+amplitude_min_m = 0.3
+fonte_amplitude = "PLACEHOLDER — por validar com piloto"
 fonte = "PLACEHOLDER — doc de análise refere ±45 min da estofa para atracação de navios >150 m, por confirmar com piloto/Capitania"
 
 # --- Regras horárias (aplicadas à previsão hora a hora) ----------------------
@@ -48,6 +52,7 @@ fonte = "PLACEHOLDER — doc de análise refere ±45 min da estofa para atracaç
 
 [[regra]]
 id = "swell"
+curto = "swell"
 # Sem setor: genérica para qualquer costa. Lisboa restringe-a a W/SW no
 # catálogo ([porto.regras.swell] em portos.toml).
 descricao = "Swell on the approach"
@@ -58,6 +63,7 @@ fonte = "PLACEHOLDER — to be validated with pilot"
 
 [[regra]]
 id = "periodo_longo"
+curto = "long swell"
 descricao = "Long swell period (heavy groundswell)"
 parametro = "swell_periodo"
 ambar = 12.0
@@ -66,6 +72,7 @@ fonte = "PLACEHOLDER — to be validated with pilot"
 
 [[regra]]
 id = "mar_total"
+curto = "waves"
 descricao = "Total significant wave height (combined sea)"
 parametro = "onda_altura"
 ambar = 3.0
@@ -74,6 +81,7 @@ fonte = "PLACEHOLDER — to be validated with pilot"
 
 [[regra]]
 id = "vento"
+curto = "wind"
 descricao = "Mean wind at 10 m"
 parametro = "vento_kn"
 ambar = 25.0
@@ -82,6 +90,7 @@ fonte = "PLACEHOLDER — to be validated with pilot"
 
 [[regra]]
 id = "rajada"
+curto = "gusts"
 descricao = "Wind gusts"
 parametro = "rajada_kn"
 ambar = 35.0
@@ -90,6 +99,7 @@ fonte = "PLACEHOLDER — to be validated with pilot"
 
 [[regra]]
 id = "visibilidade"
+curto = "visibility"
 descricao = "Horizontal visibility"
 parametro = "visibilidade_m"
 # Limiar INVERTIDO: mau quando o valor está ABAIXO do limiar (sentido = "abaixo").
@@ -100,6 +110,7 @@ fonte = "PLACEHOLDER — analysis doc cites 1 NM as the typical threshold for su
 
 [[regra]]
 id = "corrente"
+curto = "current"
 descricao = "Current on the approach"
 parametro = "corrente_kn"
 ambar = 2.0
@@ -112,6 +123,7 @@ fonte = "PLACEHOLDER — to be validated with pilot"
 
 [[regra]]
 id = "embarque_piloto"
+curto = "pilot boarding"
 descricao = "Pilot boarding (Hs at the boarding area)"
 parametro = "onda_altura"
 ambar = 2.5

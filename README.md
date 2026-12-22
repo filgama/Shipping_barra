@@ -9,8 +9,8 @@ configurada, TODOS os portos mostram uma secção "Live movements
 por rumo AIS em direto (snapshot, não um horário agendado; a caixa de
 recolha é derivada automaticamente da coordenada de aproximação quando o
 porto não tem `ais_bbox` explícito no catálogo). Lisboa, o porto original
-do projeto, tem ainda chegadas/partidas/em-porto autoritativas da APL e o
-snapshot AIS legado ("Live AIS snapshot").
+do projeto, tem ainda chegadas/partidas/em-porto autoritativas da APL;
+Helsínquia tem escalas via Digitraffic.
 
 > ⚠ **Ferramenta informativa.** Em nenhum porto substitui a autoridade
 > portuária, o VTS, a pilotagem, as tabelas de maré oficiais nem os
@@ -35,7 +35,7 @@ Gera `index.html` (landing com todos os portos) e `ports/<slug>.html`
 A variável de ambiente `AISSTREAM_KEY` (chave grátis, registo em
 [aisstream.io](https://aisstream.io)) ativa a recolha AIS em produção —
 sem ela, o site continua a funcionar na mesma (meteo-mar + regras + APL de
-Lisboa), mas as secções de movimentos AIS mostram "AIS inactive".
+Lisboa), mas as secções de movimentos AIS dizem que as posições não estão disponíveis.
 
 **Local**: definir a variável de ambiente antes de correr o script.
 
@@ -69,8 +69,10 @@ ligado a `secrets.AISSTREAM_KEY` — só falta criar o secret no repositório
    salta execuções: na prática, a cada ~4 h) e após cada merge. No Android/iPhone: abrir o link →
    menu do browser → **Adicionar ao ecrã principal**.
 
-Na landing, usa o campo "Filter ports…" para encontrar um porto; em cada
-porto, toca numa hora da timeline para veres os motivos e valores.
+Na landing, os portos com problemas vêm primeiro; toca num dos números do topo
+para ver só esse estado, usa a pesquisa por porto ou país, e ☆ para fixar os
+teus portos no topo (fica guardado só nesse browser). Em cada porto, toca numa
+hora para veres os motivos e valores, e num navio para os detalhes.
 
 ## Acrescentar ou afinar portos
 
